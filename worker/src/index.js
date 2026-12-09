@@ -84,36 +84,61 @@ function flood(chat) {
 const okUrl = (u) => /^https:\/\/(www\.)?msu\.kz\//.test(u || "");
 
 function roomOf(l) {
-  const r = l.room || (l.mode === "ДО" ? "онлайн" : "—");
-  return l.zid ? `${r}${l.zcode ? ` (Zoom ${l.zid}, код ${l.zcode})` : ` (Zoom ${l.zid})`}` : r;
+  return l.room || (l.mode === "ДО" ? "онлайн" : "—");
+}
+// Прежний вид (настройка в /notify): «601 (Zoom 947 0912 0017, код 9350)» без ссылки
+const roomOldZoom = (l) => { const r = roomOf(l); return l.zid ? `${r}${l.zcode ? ` (Zoom ${l.zid}, код ${l.zcode})` : ` (Zoom ${l.zid})`}` : r; };
+// Zoom: вместо «ID + код» даём одну ссылку. Telegram открывает только https, поэтому ссылка ведёт на страницу бота /z/<ID>/<код>,
+// а та сразу открывает приложение Zoom (zoommtg:// на компьютере, zoomus:// на телефоне) с уже подставленным кодом.
+const zoomUrl = (l, origin) => {
+  const id = String(l.zid).replace(/\D/g, ""), code = String(l.zcode || "").replace(/[^A-Za-z0-9]/g, "");
+  return `${origin}/z/${id}${code ? "/" + code : ""}`;
+};
+function zoomPage(id, code) {
+  const e = (x) => String(x).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const q = `confno=${encodeURIComponent(id)}${code ? "&pwd=" + encodeURIComponent(code) : ""}&zc=0`;
+  const web = `https://zoom.us/wc/join/${encodeURIComponent(id)}${code ? "?pwd=" + encodeURIComponent(code) : ""}`;
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Zoom</title>
+<style>body{font:18px system-ui,sans-serif;max-width:420px;margin:12vh auto;padding:0 20px;text-align:center}a.b{display:block;margin:14px 0;padding:14px;border-radius:10px;background:#2d8cff;color:#fff;text-decoration:none}a.w{color:#555}code{font-size:22px;letter-spacing:.05em}</style></head><body>
+<p>Открываем Zoom…</p>
+<a class="b" id="app" href="zoommtg://zoom.us/join?${q}">Открыть в приложении Zoom</a>
+<a class="w" href="${web}">Открыть в браузере</a>
+<p>ID: <code>${e(id)}</code>${code ? `<br>Код: <code>${e(code)}</code>` : ""}</p>
+<script>var m=/Android|iPhone|iPad|iPod/i.test(navigator.userAgent),u=(m?"zoomus":"zoommtg")+"://zoom.us/join?${q}";document.getElementById("app").href=u;setTimeout(function(){location.href=u},300)</script>
+</body></html>`;
 }
 // Оформление расписания: разделители можно поменять одной строкой.
+// Адрес Worker'а для ссылок на Zoom (запоминается при первом запросе, по умолчанию — боевой адрес)
+let ZOOM_ORIGIN = "https://msu-schedule-bot.msukz-bot.workers.dev";
 const DIV_DAY = "────୨ৎ────";               // под заголовком дня
 const DIV_WEEK = "°❀⋆.ೃ࿔*:･°❀⋆";           // между днями в /week
 const PAIR_EMOJI = ["", "1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣"];
-function lessonLine(l) {
+function lessonLine(l, zold = false) {
   const sub = l.sub ? ` [подгр. ${esc(l.sub)}]` : "";
   const kind = l.kind ? ` · <i>${esc(l.kind)}</i>` : "";
   const num = PAIR_EMOJI[l.pair] || "🕘";
   return `${num} ${hhmm(l.start_min)}–${hhmm(l.end_min)}\n<b>${esc(l.subject)}</b>${kind}${sub}\n` +
-    `🚪 ${esc(roomOf(l))}` + (l.teacher ? ` · 👤 ${esc(l.teacher)}` : "");
+    `🚪 ${esc(zold ? roomOldZoom(l) : roomOf(l))}` + (l.zid && !zold ? ` · <a href="${zoomUrl(l, ZOOM_ORIGIN)}">📹 Zoom</a>` : "") +
+    (l.teacher ? ` · 👤 ${esc(l.teacher)}` : "") +
+    // Zoom: ID и пароль на отдельных строках в моноширинном виде — по нажатию копируются
+    (l.zid && !zold ? `\nКод конференции: <code>${esc(l.zid)}</code>` + (l.zcode ? `\nПароль: <code>${esc(l.zcode)}</code>` : "") : "");
 }
-function dayFromRows(group, date, rows, title) {
+function dayFromRows(group, date, rows, title, zold = false) {
   const head = `${title ?? "📅"} <b>${fmtDate(date)}</b> · ${esc(group)}`;
   if (!rows.length) return `${head}\nЗанятий нет.`;
-  return `${head}\n${DIV_DAY}\n\n` + rows.map((l) => lessonLine(l)).join("\n\n");
+  return `${head}\n${DIV_DAY}\n\n` + rows.map((l) => lessonLine(l, zold)).join("\n\n");
 }
-function rangeFromRows(group, rows, title) {
+function rangeFromRows(group, rows, title, zold = false) {
   if (!rows.length) return `${title} · ${esc(group)}\nРасписание на эту неделю пока не найдено на Moodle. Как только оно появится, оно будет здесь.`;
   const by = {};
   for (const l of rows) (by[l.date] ||= []).push(l);
   return `${title} · ${esc(group)}\n\n` + Object.keys(by).map((d) =>
-    `<b>${fmtDate(d)}</b>\n${DIV_DAY}\n\n` + by[d].map((l) => lessonLine(l)).join("\n\n")).join(`\n\n${DIV_WEEK}\n\n`);
+    `<b>${fmtDate(d)}</b>\n${DIV_DAY}\n\n` + by[d].map((l) => lessonLine(l, zold)).join("\n\n")).join(`\n\n${DIV_WEEK}\n\n`);
 }
 const monOf = (s) => { const d = new Date(s + "T00:00:00Z"); return iso(addDays(d, -((d.getUTCDay() + 6) % 7))); };
 const NO_WEEK = "Расписание на эту неделю не найдено на Moodle, поэтому бот не знает, есть ли пары. " +
   "Если у вас есть занятия — напишите в /support и пришлите фото или файл расписания.";
-async function dayText(env, group, date, title) {
+async function dayText(env, group, date, title, zold = false) {
   const { results } = await env.DB.prepare(
     "SELECT * FROM cur_lessons WHERE group_code=?1 AND date=?2 ORDER BY start_min, sub").bind(group, date).all();
   if (!results.length && !fmtDate(date).startsWith("Вс")) {
@@ -122,13 +147,13 @@ async function dayText(env, group, date, title) {
       .bind(group, mon, iso(addDays(new Date(mon + "T00:00:00Z"), 5))).first();
     if (!any) return `${title} <b>${fmtDate(date)}</b> · ${esc(group)}\n${NO_WEEK}`;
   }
-  return dayFromRows(group, date, results, title);
+  return dayFromRows(group, date, results, title, zold);
 }
-async function rangeText(env, group, from, days, title) {
+async function rangeText(env, group, from, days, title, zold = false) {
   const to = iso(addDays(new Date(from + "T00:00:00Z"), days - 1));
   const { results } = await env.DB.prepare(
     "SELECT * FROM cur_lessons WHERE group_code=?1 AND date BETWEEN ?2 AND ?3 ORDER BY date, start_min, sub").bind(group, from, to).all();
-  return rangeFromRows(group, results, title);
+  return rangeFromRows(group, results, title, zold);
 }
 
 // Парсер Moodle запускается один раз в день вечером (см. sync.yml, ~18:50–19:00 по Астане): по просьбе техотдела вуза
@@ -209,9 +234,9 @@ const SUBS_TEXT = "Выберите, о чём присылать коротки
 const NOTIFY_TEXT = "Настройки уведомлений. Нажатие включает или выключает пункт.\n\nНапример, чтобы получать только расписание на неделю, оставьте включённым первый пункт и выключите расписание дня и напоминания перед парами.";
 // Отдельные виды напоминаний: колонки *_off (пусто или 0 — включено, 1 — выключено), чтобы у всех старых пользователей
 // всё оставалось включённым без переноса данных.
-const NOTIFY_COLS = { "n:w": "week_off", "n:d": "day_off", "n:p": "pre_off" };
+const NOTIFY_COLS = { "n:w": "week_off", "n:d": "day_off", "n:p": "pre_off", "n:z": "zoom_old" };
 async function notifyKeyboard(env, chat) {
-  const u = await env.DB.prepare("SELECT notify, map_pre, jokes, week_off, day_off, pre_off FROM users WHERE chat_id=?1").bind(chat).first();
+  const u = await env.DB.prepare("SELECT notify, map_pre, jokes, week_off, day_off, pre_off, zoom_old FROM users WHERE chat_id=?1").bind(chat).first();
   const on = (v) => (v ? "⬜ " : "✅ ");
   return { inline_keyboard: [
     [{ text: (u?.notify ? "🔔 Уведомления: вкл" : "🔕 Уведомления: выкл"), callback_data: "n:t" }],
@@ -219,11 +244,12 @@ async function notifyKeyboard(env, chat) {
     [{ text: on(u?.day_off) + "Расписание дня (за час до первой пары)", callback_data: "n:d" }],
     [{ text: on(u?.pre_off) + "Напоминание перед каждой парой", callback_data: "n:p" }],
     [{ text: (u?.map_pre ? "✅ " : "⬜ ") + `Карта кабинета за ${MAP_LEAD} мин до пары` + (u?.pre_off ? " (с напоминанием)" : ""), callback_data: "n:m" }],
+    [{ text: u?.zoom_old === 1 ? "📹 Zoom: ID и код в скобках (как раньше)" : "📹 Zoom: ссылка, ID и пароль отдельно", callback_data: "n:z" }],
     [{ text: (u?.jokes === 1 ? "✅ " : "⬜ ") + `Анекдот дня в ${JOKE_HOUR}:00`, callback_data: "n:j" }] ] };
 }
 
 async function userGroup(env, chat) {
-  const u = await env.DB.prepare("SELECT group_code, notify FROM users WHERE chat_id=?1").bind(chat).first();
+  const u = await env.DB.prepare("SELECT group_code, notify, zoom_old FROM users WHERE chat_id=?1").bind(chat).first();
   return u;
 }
 
@@ -276,20 +302,27 @@ const INFO_TEXT = `<b>Что умеет Мудлик</b>
 const BROADCAST = null;
 
 // ---------------------------------------------------------------- Анекдот дня
-// Раз в сутки в 9:00 присылаем один анекдот из «Лучших анекдотов дня» (там лучшее за вчера). Только тем, кто согласился (users.jokes=1).
+// Раз в сутки в 9:00 присылаем один случайный анекдот из категории «Бородатые анекдоты» (smeshnye-anekdoty.com, ~30 страниц по 30).
+// Один запрос к сайту в день: случайная страница -> случайный ещё не присылавшийся анекдот. Мат заменяем звёздочками.
+// Только тем, кто согласился (users.jokes=1).
 // Всем остальным один раз приходит вопрос с кнопками «Да/Нет»; без ответа (jokes IS NULL) человек просто ничего не получает,
 // а остальные уведомления идут как обычно. Рассылка использует только остаток лимита отправок и не мешает расписанию.
-const JOKE_URL = "https://anekdotov.net/anekdot/day/";
+const JOKE_URL = "https://smeshnye-anekdoty.com/cat/4";
+const JOKE_SRC = "smeshnye-anekdoty.com";
+const jokePageUrl = (p) => (p > 1 ? `${JOKE_URL}?p_=${p}` : JOKE_URL);
 const JOKE_ASK_FROM = 11 * 60, JOKE_ASK_TO = 20 * 60;           // когда задаём вопрос (после утренних рассылок)
 const JOKE_ASK_TEXT = "😄 <b>Хотите получать анекдот дня?</b>\n\nКаждое утро в 9:00 — один анекдот. Передумать можно в любой момент в /notify.";
 const JOKE_KB = { inline_keyboard: [
   [{ text: "✅ Да, хочу", callback_data: "j:1" }],
   [{ text: "🚫 Не хочу получать такого рода уведомления", callback_data: "j:x" }],
   [{ text: "❌ Нет, спасибо", callback_data: "j:0" }] ] };
-// Простой фильтр: мат и совсем откровенные темы пропускаем (берём следующий анекдот). Список можно дополнять.
-const JOKE_BAD = /х[уy][йеёяию]|пизд|бляд|бля[тд]ь|пидор|пидр|мудак|залуп|гандон|[её]б(?:ать|ан[аоуыи]?|ал[аио]?|аш|ну[лт]|ун)|проститутк|шлюх|сиськ|трахат|трахн|секс|путин|путл/i;
+// Темы, которые не присылаем совсем (берём другой анекдот). Мат сюда не входит: его закрываем звёздочками (censor).
+const JOKE_BAD = /проститутк|шлюх|сиськ|трахат|трахн|секс|путин|путл/i;
+// Мат: проверяем каждое слово целиком, чтобы не задеть обычные слова («небо», «психует», «мудрый», «сучок»).
+const MAT_WORD = /^(?:(?:на|по|от|ни|за|до|при|о|вы|об|раз|рас)?х[уy][йеёяию]|.*пизд|бля(?:д|ть|$)|(?:за|по|на|вы|от|у|съ|разъ|до|при|про|пере|под|подъ|о|об|въ|вз|из|недо|долбо)?[её]б(?:[аеиоуыё]|л|н|ст|$)|муд(?:ак|ил|о[зх])|залуп|гандон|пид[оа]?р|су(?:ка|ки|ку|кой|чк))/i;
+const censor = (t) => t.replace(/[А-Яа-яЁё]+/g, (w) => (MAT_WORD.test(w) ? w[0] + "*".repeat(Math.max(1, w.length - (w.length > 3 ? 2 : 1))) + (w.length > 3 ? w.at(-1) : "") : w));
 
-function jokeText(text) { return `😄 <b>Анекдот дня</b>\n\n${esc(text)}\n\n<i>anekdotov.net</i>`; }
+function jokeText(text) { return `😄 <b>Анекдот дня</b>\n\n${esc(text)}\n\n<i>${JOKE_SRC}</i>`; }
 
 // Страница «Лучшие анекдоты дня»: сверху лучший анекдот вчерашнего дня, ниже — лучшие за эту же дату прошлых лет.
 // Каждый анекдот: <b>дата</b></font>:</div> <div class="anekdot"><p> …текст… </p></div>
@@ -304,13 +337,18 @@ function htmlText(x) {
 }
 function parseJokes(html) {
   const out = [];
+  // smeshnye-anekdoty.com: <div class="item joke-123"> <p>…</p><p>…</p> <div class="footer">
+  const re2 = /<div class="item joke-\d+">([\s\S]*?)<div class="footer">/gi;
+  for (let m; (m = re2.exec(html)); ) { const t = htmlText(m[1].replace(/<\/p>\s*<p[^>]*>/gi, "\n")); if (t) out.push(censor(t)); }
+  if (out.length) return out;
   // Разметка на сайте старая (HTML 3.2): кавычки и закрывающие теги могут отсутствовать, регистр любой — берём текст до </div>.
   const re = /<div[^>]*class\s*=\s*["']?anekdot(?=["'\s>])[^>]*>([\s\S]*?)<\/div>/gi;
   for (let m; (m = re.exec(html)); ) { const t = htmlText(m[1]); if (t) out.push(t); }
   return out;
 }
-// Первый подходящий анекдот (самый свежий сверху); уже присылавшиеся (seen) и неподходящие пропускаем.
-function pickJoke(list, seen = new Set()) {
+// Подходящий анекдот: уже присылавшиеся (seen) и неподходящие пропускаем. shuffle — случайный, иначе первый по порядку.
+function pickJoke(list, seen = new Set(), shuffle = false) {
+  if (shuffle) { list = list.slice(); for (let i = list.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [list[i], list[j]] = [list[j], list[i]]; } }
   for (const t of list) {
     if (t.length >= 30 && t.length <= 900 && !JOKE_BAD.test(t) && !seen.has(t)) return t;
   }
@@ -318,7 +356,10 @@ function pickJoke(list, seen = new Set()) {
 }
 // Сайт может не пускать запросы с серверов Cloudflare (403 и т.п.). Тогда анекдоты подкладывает GitHub Actions
 // (parser/jokes.py) в запас: строки jokes с day = 'p:…'. Запас берём только когда прямой запрос не удался.
-async function fetchJoke(seen, url = JOKE_URL) {
+async function fetchJoke(seen, url = null, pages = 30) {
+  const page = 1 + Math.floor(Math.random() * Math.max(1, pages));
+  const random = !url;
+  url ||= jokePageUrl(page);
   try {
     const r = await fetch(url, { headers: {
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -330,9 +371,10 @@ async function fetchJoke(seen, url = JOKE_URL) {
     const cs = (ct.match(/charset=([\w-]+)/i) || head.match(/charset=["']?([\w-]+)/i) || [])[1] || "utf-8";
     let html; try { html = new TextDecoder(cs).decode(buf); } catch { html = new TextDecoder("utf-8").decode(buf); }
     const list = parseJokes(html);
-    if (!list.length) return { err: "нет анекдотов в HTML" };
-    const t = pickJoke(list, seen);
-    return t ? { text: t } : { err: "все уже были или не прошли фильтр" };
+    const last = Number((html.match(/p_=(\d+)"[^>]*class="last"/) || [])[1]) || 0;   // сколько всего страниц
+    if (!list.length) return { err: `нет анекдотов в HTML (стр. ${page})`, last };
+    const t = pickJoke(list, seen, random);
+    return t ? { text: t, last } : { err: `стр. ${page}: все уже были или не прошли фильтр`, last };
   } catch (e) { return { err: String(e && e.message || e).slice(0, 60) }; }
 }
 // Берём анекдот на сегодня (один запрос к сайту в сутки; при неудаче повтор не чаще раза в 10 минут до 10:30).
@@ -344,13 +386,17 @@ async function ensureJoke(env, today, m) {
   const [day, at] = (t?.v || "").split("|");
   if (day === today && m - Number(at) < 10) return;
   await env.DB.prepare("INSERT OR REPLACE INTO meta (k,v) VALUES ('joke_try', ?1)").bind(`${today}|${m}`).run();
-  const { results: prev } = await env.DB.prepare("SELECT text FROM jokes WHERE day NOT LIKE 'p:%' ORDER BY day DESC LIMIT 60").all();
+  const { results: prev } = await env.DB.prepare("SELECT text FROM jokes WHERE day NOT LIKE 'p:%' ORDER BY day DESC LIMIT 1000").all();
   const seen = new Set(prev.map((r) => r.text));
-  let { text, err } = await fetchJoke(seen);
+  const pg = Number((await env.DB.prepare("SELECT v FROM meta WHERE k='joke_pages'").first())?.v) || 30;
+  let { text, err, last } = await fetchJoke(seen, null, pg);
+  if (last && last !== pg) await env.DB.prepare("INSERT OR REPLACE INTO meta (k,v) VALUES ('joke_pages', ?1)").bind(String(last)).run();
   let from = "сайт";
   if (!text) {   // запасной вариант: анекдот из пула, который пополняет GitHub Actions
     const { results: pool } = await env.DB.prepare("SELECT text FROM jokes WHERE day LIKE 'p:%' ORDER BY day DESC LIMIT 80").all();
-    text = pickJoke(pool.map((r) => r.text), seen);
+    const raw = new Map(pool.map((r) => [censor(r.text), r.text]));
+    text = pickJoke([...raw.keys()], seen, true);
+    if (text) await env.DB.prepare("DELETE FROM jokes WHERE day LIKE 'p:%' AND text=?1").bind(raw.get(text)).run();
     from = "пул";
   }
   await env.DB.prepare("INSERT OR REPLACE INTO meta (k,v) VALUES ('joke_src', ?1)").bind(
@@ -585,34 +631,34 @@ async function handleMessage(env, msg) {
   const u = await userGroup(env, chat);
   if (!u?.group_code) return chooseGroup(env, chat);
   const today = iso(nowLocal(env));
-  const g = u.group_code;
+  const g = u.group_code, zold = u.zoom_old === 1;
   if (["/today", "/tomorrow", "/week", "/nextweek", "/next"].includes(cmd)) {
     if ((await wrongGroups(env))[g]) await send(env, chat, wrongText(g), { reply_markup: supportKb });
     const has = await env.DB.prepare("SELECT 1 FROM cur_lessons WHERE group_code=?1 LIMIT 1").bind(g).first();
     if (!has) return reply(env, chat, `Для группы <b>${esc(g)}</b> расписание пока не опубликовано на Moodle. Как только оно появится, оно будет здесь автоматически.`);
   }
   if (cmd === "/news") return send(env, chat, SUBS_TEXT, { reply_markup: await subsKeyboard(env, chat) });
-  if (cmd === "/today") return reply(env, chat, await dayText(env, g, today, "📅 Сегодня"));
-  if (cmd === "/tomorrow") return reply(env, chat, await dayText(env, g, iso(addDays(nowLocal(env), 1)), "📅 Завтра"));
+  if (cmd === "/today") return reply(env, chat, await dayText(env, g, today, "📅 Сегодня", zold));
+  if (cmd === "/tomorrow") return reply(env, chat, await dayText(env, g, iso(addDays(nowLocal(env), 1)), "📅 Завтра", zold));
   if (cmd === "/week") {
     const d = nowLocal(env);
     if (d.getUTCDay() === 0) {   // в воскресенье «эта неделя» уже прошла — показываем наступающую
       const mon = addDays(d, 1);
-      return reply(env, chat, await rangeText(env, g, iso(mon), 6, `🗓 Неделя с ${fmtDate(iso(mon)).slice(3)}`));
+      return reply(env, chat, await rangeText(env, g, iso(mon), 6, `🗓 Неделя с ${fmtDate(iso(mon)).slice(3)}`, zold));
     }
     const mon = addDays(d, -((d.getUTCDay() + 6) % 7));
-    return reply(env, chat, await rangeText(env, g, iso(mon), 6, "🗓 Эта неделя"));
+    return reply(env, chat, await rangeText(env, g, iso(mon), 6, "🗓 Эта неделя", zold));
   }
   if (cmd === "/nextweek") {
     const d = nowLocal(env); const mon = addDays(d, 7 - ((d.getUTCDay() + 6) % 7));
-    return reply(env, chat, await rangeText(env, g, iso(mon), 6, "🗓 Следующая неделя"));
+    return reply(env, chat, await rangeText(env, g, iso(mon), 6, "🗓 Следующая неделя", zold));
   }
   if (cmd === "/next") {
     const d = nowLocal(env); const m = d.getUTCHours() * 60 + d.getUTCMinutes();
     const l = await env.DB.prepare(
       "SELECT * FROM cur_lessons WHERE group_code=?1 AND (date>?2 OR (date=?2 AND end_min>?3)) ORDER BY date, start_min LIMIT 1")
       .bind(g, today, m).first();
-    return reply(env, chat, l ? `⏭ Ближайшая пара — <b>${fmtDate(l.date)}</b>\n\n${lessonLine(l)}` : "Ближайших занятий в расписании нет.");
+    return reply(env, chat, l ? `⏭ Ближайшая пара — <b>${fmtDate(l.date)}</b>\n\n${lessonLine(l, zold)}` : "Ближайших занятий в расписании нет.");
   }
   if (cmd === "/room") {
     const no = (text.split(/\s+/)[1] || "").replace(/\D/g, "");
@@ -742,7 +788,7 @@ async function tick(env) {
   // 1) за 15 минут до пары (рассылка допускается с 22-й минуты, если очередь большая)
   if (g1) {
     const { results } = await env.DB.prepare(
-      `SELECT u.chat_id, u.map_pre, l.* FROM users u JOIN cur_lessons l ON l.group_code=u.group_code
+      `SELECT u.chat_id, u.map_pre, u.zoom_old, l.* FROM users u JOIN cur_lessons l ON l.group_code=u.group_code
        WHERE u.notify=1 AND COALESCE(u.pre_off,0)=0 AND l.date=?1 AND l.start_min-?2 BETWEEN 5 AND CASE WHEN u.map_pre=1 THEN 27 ELSE 22 END
          AND NOT EXISTS (SELECT 1 FROM sent s WHERE s.chat_id=u.chat_id AND s.k='pre:'||l.date||':'||l.start_min)
        ORDER BY l.start_min, u.chat_id, l.sub`).bind(today, m).all();
@@ -751,7 +797,7 @@ async function tick(env) {
       const nos = [...new Set(rows.map(roomNo).filter(Boolean))];
       const photo = withMap && nos.length === 1 && rows.every((r) => roomNo(r) === nos[0]) ? mapUrl(nos[0]) : null;
       const target = withMap ? MAP_LEAD : 15;
-      const text = `⏰ Через ${rows[0].start_min - m} мин:\n\n` + rows.map((l) => lessonLine(l)).join("\n\n");
+      const text = `⏰ Через ${rows[0].start_min - m} мин:\n\n` + rows.map((l) => lessonLine(l, rows[0].zoom_old === 1)).join("\n\n");
       return { chat_id: rows[0].chat_id, key: `pre:${today}:${rows[0].start_min}`, lead: rows[0].start_min - m - target,
         T: 0, text, photo: photo && text.length <= 1000 ? photo : null };
     });
@@ -761,7 +807,7 @@ async function tick(env) {
   // 2) за час до первой пары — расписание на сегодня
   if (budget > 0 && g2) {
     const { results: us } = await env.DB.prepare(
-      `SELECT u.chat_id, u.group_code, x.f FROM users u
+      `SELECT u.chat_id, u.group_code, u.zoom_old, x.f FROM users u
        JOIN (SELECT group_code, MIN(start_min) f FROM cur_lessons WHERE date=?1 GROUP BY group_code) x ON x.group_code=u.group_code
        WHERE u.notify=1 AND COALESCE(u.day_off,0)=0 AND x.f-?2 BETWEEN 30 AND 75
          AND NOT EXISTS (SELECT 1 FROM sent s WHERE s.chat_id=u.chat_id AND s.k='day:'||?1)`).bind(today, m).all();
@@ -773,7 +819,7 @@ async function tick(env) {
         `SELECT * FROM cur_lessons WHERE date=?1 AND group_code IN (${gs.map((_, i) => "?" + (i + 2)).join(",")}) ORDER BY start_min, sub`)
         .bind(today, ...gs).all();
       const byG = groupBy(results, (r) => r.group_code);
-      for (const c of chosen) { jobs.push({ chat_id: c.chat_id, key: c.key, text: dayFromRows(c.group_code, today, byG.get(c.group_code) || [], "☀️ Сегодня") }); budget--; }
+      for (const c of chosen) { jobs.push({ chat_id: c.chat_id, key: c.key, text: dayFromRows(c.group_code, today, byG.get(c.group_code) || [], "☀️ Сегодня", c.zoom_old === 1) }); budget--; }
     }
   }
 
@@ -811,7 +857,7 @@ async function tick(env) {
   }
   if (sunOk) {
     const { results: us } = await env.DB.prepare(
-      `SELECT u.chat_id, u.group_code FROM users u WHERE u.notify=1 AND COALESCE(u.week_off,0)=0 AND u.group_code IS NOT NULL
+      `SELECT u.chat_id, u.group_code, u.zoom_old FROM users u WHERE u.notify=1 AND COALESCE(u.week_off,0)=0 AND u.group_code IS NOT NULL
          AND NOT EXISTS (SELECT 1 FROM sent s WHERE s.chat_id=u.chat_id AND s.k='sun:'||?1) LIMIT ?2`).bind(today, budget).all();
     if (us.length) {
       const mon = iso(addDays(d, 1)), sat = iso(addDays(d, 6));
@@ -820,7 +866,7 @@ async function tick(env) {
         `SELECT * FROM cur_lessons WHERE date BETWEEN ?1 AND ?2 AND group_code IN (${gs.map((_, i) => "?" + (i + 3)).join(",")}) ORDER BY date, start_min, sub`)
         .bind(mon, sat, ...gs).all();
       const byG = groupBy(results, (r) => r.group_code);
-      for (const u of us) { jobs.push({ chat_id: u.chat_id, key: "sun:" + today, text: rangeFromRows(u.group_code, byG.get(u.group_code) || [], "🗓 Расписание на неделю") }); budget--; }
+      for (const u of us) { jobs.push({ chat_id: u.chat_id, key: "sun:" + today, text: rangeFromRows(u.group_code, byG.get(u.group_code) || [], "🗓 Расписание на неделю", u.zoom_old === 1) }); budget--; }
     }
   }
   // 3b) воскресенье 13:00–14:00 — итоги недели (статистика по направлениям)
@@ -884,7 +930,7 @@ async function tick(env) {
     const js = await ensureSorry(env, m);
     if (js) {
       const text = "😅 <b>Извините за пропущенные анекдоты!</b>\nУ нас были неполадки, зато вот два за те дни:\n\n" +
-        js.map((j) => `<b>${ruDate(j.day)}</b>\n${esc(j.text)}`).join("\n\n") + "\n\n<i>anekdotov.net</i>";
+        js.map((j) => `<b>${ruDate(j.day)}</b>\n${esc(j.text)}`).join("\n\n") + `\n\n<i>${JOKE_SRC}</i>`;
       const { results: us } = await env.DB.prepare(
         `SELECT u.chat_id FROM users u WHERE u.notify=1 AND u.jokes=1
            AND NOT EXISTS (SELECT 1 FROM sent s WHERE s.chat_id=u.chat_id AND s.k=?1) LIMIT ?2`).bind("bc:" + SORRY.id, Math.min(budget, 20)).all();
@@ -937,6 +983,8 @@ async function tick(env) {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
+    const zm = /^\/z\/(\d{8,12})(?:\/([A-Za-z0-9]{1,16}))?$/.exec(url.pathname);
+    if (zm && req.method === "GET") return new Response(zoomPage(zm[1], zm[2] || ""), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer" } });
     if (url.pathname === "/setup") {
       if (!safeEq(url.searchParams.get("key") || "", env.SETUP_KEY)) return new Response("not found", { status: 404 });
       if (!/^[A-Za-z0-9_-]{16,256}$/.test(env.WEBHOOK_SECRET || ""))
