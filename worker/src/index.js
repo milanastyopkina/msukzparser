@@ -928,6 +928,19 @@ async function whereNow(env, chat, g, zold) {
   return send(env, chat, text + (nos.length > 1 ? `\n\nКарты: ${nos.map((n) => "/room " + n).join(", ")}` : ""));
 }
 
+// ---------------------------------------------------------------- Счётчик команд (для итогов года)
+// usage: сколько раз каждый пользователь вызывал каждую команду. Только известные команды, синонимы сводятся к одной.
+const USAGE_CMDS = new Set(["/start", "/group", "/today", "/tomorrow", "/week", "/nextweek", "/next", "/where", "/room", "/freerooms",
+  "/notify", "/news", "/joke", "/calc", "/deadlines", "/info", "/support"]);
+const USAGE_ALIAS = { "/help": "/info", "/anekdot": "/joke", "/free": "/freerooms", "/deadline": "/deadlines", "/dl": "/deadlines" };
+async function countUsage(env, chat, cmd) {
+  const c = USAGE_ALIAS[cmd] || cmd;
+  if (!USAGE_CMDS.has(c)) return;
+  try {
+    await env.DB.prepare("INSERT INTO usage(chat_id, cmd, n) VALUES(?1, ?2, 1) ON CONFLICT(chat_id, cmd) DO UPDATE SET n = n + 1").bind(chat, c).run();
+  } catch { /* таблицы ещё нет — не мешаем ответу */ }
+}
+
 async function handleMessage(env, msg) {
   const chat = msg.chat.id;
   const fl = flood(chat);
@@ -935,6 +948,7 @@ async function handleMessage(env, msg) {
   if (fl === "warn") return send(env, chat, "Слишком много запросов. Подождите минуту.");
   const text = (msg.text || "").trim();
   const cmd = text.split(/[\s@]/)[0].toLowerCase();
+  await countUsage(env, chat, cmd);
   if (cmd === "/info" || cmd === "/help") return send(env, chat, INFO_TEXT, { reply_markup: supportKb });
   if (cmd === "/stats") return send(env, chat, await statsText(env));
   if (cmd === "/joke" || cmd === "/anekdot") {
