@@ -271,6 +271,7 @@ const INFO_TEXT = `<b>Что умеет Мудлик</b>
 /next — ближайшая пара
 /group — сменить группу
 /room 507 — карта кабинета (5–7 этажи)
+/where — где сейчас (или следующая) моя пара, с картой кабинета
 /freerooms — какие кабинеты сейчас свободны и до скольких; можно выбрать другой день и время (/freerooms 26.11 14:10). Список считается по расписанию, поэтому кабинет всё же может быть занят.
 
 <b>Уведомления</b> (включены по умолчанию)
@@ -279,6 +280,10 @@ const INFO_TEXT = `<b>Что умеет Мудлик</b>
 • за 15 минут до каждой пары — какая пара и в каком кабинете
 В /notify каждый вид уведомлений включается и выключается отдельно: например, можно оставить только расписание на неделю. Там же можно включить карту кабинета: за 20 минут до пары бот пришлёт карту этажа с отмеченным кабинетом.
 Выключить и включить все уведомления: /notify off и /notify on
+
+<b>Инструменты</b>
+/calc — калькулятор баллов по БРС: введите максимумы по пунктам и свои баллы (неизвестные — прочерком), бот посчитает, сколько нужно на 5, 4 и 3 и возможно ли это. Предметы можно сохранить.
+/deadlines — свои дедлайны и экзамены: бот покажет, сколько осталось, и напомнит, когда выберете: за неделю, за день или за час. Быстро добавить: /deadlines 15.12 10:00 КР по макро
 
 <b>Новости и объявления</b>
 /news — выберите, какие разделы сайта msu.kz вам интересны: объявления, новости, конференции и семинары, гостевые лекции, олимпиады, школы юных МГУ. По умолчанию включены только «Объявления». Приходит короткий заголовок и ссылка на сайт.
@@ -600,6 +605,314 @@ async function freeCallback(env, cb, chat) {
   return edit(await freeView(env, date, at, page, mm[4] === "n"));
 }
 
+// ================================================================ Инструменты студента: /calc, /deadlines, /where
+// Состояние диалога («жду максимумы», «жду баллы»…) хранится в users.wait: "<вид>|<минута unix>|<данные>". Через 30 минут забывается.
+const WAIT_TTL = 30 * 60;
+async function setWait(env, chat, kind, data = "") {
+  await env.DB.prepare("UPDATE users SET wait=?2 WHERE chat_id=?1").bind(chat, kind ? `${kind}|${nowSec(env)}|${data}` : null).run();
+}
+async function getWait(env, chat) {
+  const r = await env.DB.prepare("SELECT wait FROM users WHERE chat_id=?1").bind(chat).first();
+  if (!r?.wait) return null;
+  const i = r.wait.indexOf("|"), j = r.wait.indexOf("|", i + 1);
+  const kind = r.wait.slice(0, i), ts = Number(r.wait.slice(i + 1, j)), data = r.wait.slice(j + 1);
+  return nowSec(env) - ts > WAIT_TTL ? null : { kind, data };
+}
+// без группы users-строки может не быть — создаём (notify=0, чтобы не было рассылок без группы)
+async function ensureUser(env, chat) {
+  await env.DB.prepare("INSERT OR IGNORE INTO users(chat_id, notify) VALUES(?1, 0)").bind(chat).run();
+}
+const fmtN = (x) => (Math.round(x * 10) / 10).toString().replace(".", ",");
+const num = (s) => { const v = Number(String(s).trim().replace(",", ".")); return Number.isFinite(v) ? v : NaN; };
+
+// ---------------------------------------------------------------- Калькулятор БРС
+// Пороги по умолчанию — как в БРС КФ МГУ: 85% отлично, 65% хорошо, 40% удовлетворительно (от суммы максимумов).
+const CALC_THR = [85, 65, 40];
+const GRADES = [["🟢", "Отлично"], ["🟡", "Хорошо"], ["🟠", "Удовлетворительно"]];
+const CALC_ASK_MAX = "🧮 <b>Калькулятор баллов</b>\n\nНапишите через запятую <b>максимум баллов</b> по каждому пункту БРС (можно с названиями):\n" +
+  "<code>Семинары 30, Модели 30, КР1 40, КР2 40, Экзамен 60</code>\nили просто <code>30, 30, 40, 40, 60</code>\n\n" +
+  "Пороги по умолчанию 85% / 65% / 40% от суммы. Если у вас другие, добавьте отдельной строкой: <code>пороги 85, 65, 40</code>";
+function parseCalcMax(text) {
+  let thr = CALC_THR;
+  const lines = text.split("\n").filter((l) => {
+    const m = /^\s*пороги?\s*:?\s*(.+)$/i.exec(l);
+    if (!m) return true;
+    const t = m[1].split(/[,;\s]+/).filter(Boolean).map(num);
+    if (t.length === 3 && t.every((x) => x > 0 && x <= 100) && t[0] > t[1] && t[1] > t[2]) thr = t;
+    else throw new Error("Пороги — три числа в процентах по убыванию, например: пороги 85, 65, 40");
+    return false;
+  });
+  const parts = lines.join(",").split(/[,;]/).map((s) => s.trim()).filter(Boolean);
+  if (!parts.length || parts.length > 20) throw new Error("Нужно от 1 до 20 пунктов через запятую.");
+  const items = parts.map((p, i) => {
+    const m = /^(.*?)\s*(\d+(?:[.,]\d+)?)\s*$/.exec(p);
+    if (!m) throw new Error(`Не понял «${p.slice(0, 30)}»: в конце каждого пункта должно быть число.`);
+    const max = num(m[2]);
+    if (!(max > 0 && max <= 1000)) throw new Error(`Максимум «${p.slice(0, 30)}» должен быть от 1 до 1000.`);
+    return { n: (m[1].replace(/[:—–-]+$/, "").trim() || `Пункт ${i + 1}`).slice(0, 30), max };
+  });
+  return { items, thr };
+}
+function calcAskScores(cfg) {
+  return `Пункты: ${cfg.items.map((x) => `${esc(x.n)} (${fmtN(x.max)})`).join(", ")}\n\n` +
+    `Теперь напишите <b>свои баллы</b> в том же порядке через запятую — ${cfg.items.length} шт. Если оценки ещё нет, ставьте прочерк:\n` +
+    `<code>${cfg.items.map((_, i) => (i % 2 ? "-" : Math.round(cfg.items[i].max * 0.8))).join(", ")}</code>`;
+}
+function parseScores(text, cfg) {
+  const parts = text.split(/[,;\n]/).map((s) => s.trim());
+  if (parts.length !== cfg.items.length) throw new Error(`Нужно ${cfg.items.length} значений через запятую, а у вас ${parts.length}. Неизвестные — прочерком «-».`);
+  return parts.map((p, i) => {
+    if (p === "" || /^[-—–?]+$/.test(p)) return null;
+    const v = num(p);
+    if (!(v >= 0)) throw new Error(`Не понял «${p.slice(0, 20)}» (пункт ${i + 1}). Пишите число или прочерк.`);
+    if (v > cfg.items[i].max) throw new Error(`${cfg.items[i].n}: ${fmtN(v)} больше максимума ${fmtN(cfg.items[i].max)}.`);
+    return v;
+  });
+}
+function calcResult(cfg, sc, title = "") {
+  const T = cfg.items.reduce((a, x) => a + x.max, 0);
+  const K = sc.reduce((a, v) => a + (v ?? 0), 0);
+  const open = cfg.items.map((x, i) => ({ ...x, i })).filter((x) => sc[x.i] == null);
+  const R = open.reduce((a, x) => a + x.max, 0);
+  const pts = cfg.thr.map((p) => Math.ceil((T * p) / 100 - 1e-9));
+  let out = `🧮 <b>${title ? esc(title) : "Расчёт баллов"}</b>\nНабрано <b>${fmtN(K)}</b> из ${fmtN(T)}`;
+  if (!open.length) {
+    const g = pts.findIndex((p) => K >= p);
+    return out + ` (${fmtN((K / T) * 100)}%)\n\nИтог: ${g < 0 ? "🔴 <b>Неудовлетворительно</b>" : `${GRADES[g][0]} <b>${GRADES[g][1]}</b>`}` +
+      `\n\nПороги: ${pts.map((p, i) => `${GRADES[i][1].toLowerCase()} ${p}+`).join(", ")}`;
+  }
+  out += `. Ещё не оценено: ${open.map((x) => esc(x.n)).join(", ")} (до ${fmtN(R)})`;
+  for (let g = 0; g < 3; g++) {
+    const need = pts[g] - K;
+    out += `\n\n${GRADES[g][0]} <b>${GRADES[g][1]}</b> (${pts[g]}+): `;
+    if (need <= 0) { out += "✅ уже набрано, даже если дальше будут нули"; continue; }
+    if (need > R + 1e-9) { out += `❌ недостижимо — максимум ${fmtN(K + R)}`; continue; }
+    const f = need / R;
+    out += `нужно ещё <b>${fmtN(need)}</b> из ${fmtN(R)} — это ~${Math.ceil(f * 100)}% за каждый оставшийся пункт` +
+      (open.length > 1 ? "\n   " + open.map((x) => `${esc(x.n)} ≥ ${fmtN(Math.ceil(x.max * f * 2 - 1e-9) / 2)}`).join(" · ") : "");
+  }
+  return out + "\n\n<i>Можно сразу прислать другие баллы — пересчитаю.</i>";
+}
+const calcKb = (saved) => ({ inline_keyboard: [[saved ? { text: "🗑 Удалить предмет", callback_data: "cl:del" } : { text: "💾 Сохранить предмет", callback_data: "cl:sv" }, { text: "➕ Новый расчёт", callback_data: "cl:n" }]] });
+
+async function calcStart(env, chat) {
+  await ensureUser(env, chat);
+  const { results } = await env.DB.prepare("SELECT rowid id, name FROM calc WHERE chat_id=?1 ORDER BY name LIMIT 15").bind(chat).all();
+  if (results.length) {
+    await setWait(env, chat, "");
+    const rows = results.map((r) => [{ text: "📘 " + r.name, callback_data: "cl:s:" + r.id }]);
+    rows.push([{ text: "➕ Новый предмет", callback_data: "cl:n" }]);
+    return send(env, chat, "🧮 <b>Калькулятор баллов</b>\nВыберите сохранённый предмет или посчитайте новый:", { reply_markup: { inline_keyboard: rows } });
+  }
+  await setWait(env, chat, "cm");
+  return send(env, chat, CALC_ASK_MAX);
+}
+// Ответы текстом в диалоге калькулятора. cfg (пункты и пороги) едет в users.wait как JSON.
+async function calcText(env, chat, w, text) {
+  try {
+    if (w.kind === "cm") {
+      const cfg = parseCalcMax(text);
+      await setWait(env, chat, "cs", JSON.stringify(cfg));
+      return send(env, chat, calcAskScores(cfg));
+    }
+    const st = JSON.parse(w.data);
+    if (w.kind === "cn") {             // название для сохранения
+      const name = text.replace(/[<>]/g, "").trim().slice(0, 40);
+      if (!name) return send(env, chat, "Напишите название предмета, например: Макроэкономика");
+      const c = await env.DB.prepare("SELECT COUNT(*) c FROM calc WHERE chat_id=?1").bind(chat).first();
+      if ((c?.c || 0) >= 15) return send(env, chat, "Можно сохранить до 15 предметов. Удалите ненужный в /calc.");
+      await env.DB.prepare("INSERT OR REPLACE INTO calc(chat_id, name, cfg) VALUES(?1,?2,?3)").bind(chat, name, JSON.stringify({ items: st.items, thr: st.thr })).run();
+      await setWait(env, chat, "cs", JSON.stringify({ items: st.items, thr: st.thr, name }));
+      return send(env, chat, `💾 Сохранено: <b>${esc(name)}</b>. В следующий раз откройте /calc и выберите предмет — останется ввести только баллы.\n\nМожно прямо сейчас прислать другие баллы.`);
+    }
+    if (w.kind === "cs") {
+      const sc = parseScores(text, st);
+      await setWait(env, chat, "cs", w.data);
+      return send(env, chat, calcResult(st, sc, st.name), { reply_markup: calcKb(!!st.name) });
+    }
+  } catch (e) {
+    return send(env, chat, "⚠️ " + esc(e.message || String(e)) + "\n\nПопробуйте ещё раз или начните заново: /calc");
+  }
+}
+async function calcCallback(env, cb, chat) {
+  await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
+  const d = cb.data;
+  if (d === "cl:n") { await ensureUser(env, chat); await setWait(env, chat, "cm"); return send(env, chat, CALC_ASK_MAX); }
+  const w = await getWait(env, chat);
+  if (d === "cl:sv") {
+    if (w?.kind !== "cs") return send(env, chat, "Расчёт устарел, начните заново: /calc");
+    await setWait(env, chat, "cn", w.data);
+    return send(env, chat, "Как назвать предмет? Например: <code>Макроэкономика</code>");
+  }
+  if (d === "cl:del") {
+    const name = w?.kind === "cs" ? JSON.parse(w.data).name : null;
+    if (!name) return send(env, chat, "Откройте предмет в /calc, чтобы удалить его.");
+    await env.DB.prepare("DELETE FROM calc WHERE chat_id=?1 AND name=?2").bind(chat, name).run();
+    await setWait(env, chat, "");
+    return send(env, chat, `🗑 Предмет «${esc(name)}» удалён.`);
+  }
+  const m = /^cl:s:(\d+)$/.exec(d);
+  if (m) {
+    const r = await env.DB.prepare("SELECT name, cfg FROM calc WHERE rowid=?1 AND chat_id=?2").bind(Number(m[1]), chat).first();
+    if (!r) return send(env, chat, "Такого предмета больше нет. /calc");
+    const cfg = { ...JSON.parse(r.cfg), name: r.name };
+    await setWait(env, chat, "cs", JSON.stringify(cfg));
+    return send(env, chat, `📘 <b>${esc(r.name)}</b>\n` + calcAskScores(cfg), { reply_markup: { inline_keyboard: [[{ text: "🗑 Удалить предмет", callback_data: "cl:del" }]] } });
+  }
+}
+
+// ---------------------------------------------------------------- Дедлайны и экзамены (сам студент ставит)
+// Когда напоминать, студент выбирает кнопками (deadlines.rem, буквы через запятую; пусто/NULL = «d,h»):
+//   w — за неделю (в 19:00), d — накануне (в 19:00), h — за час до времени (если время не указано — в сам день в 9:00).
+// Отметки об отправке в sent: dlw:<id>, dl1:<id>, dl2:<id>.
+// Приходят всегда, даже если общие уведомления выключены: студент сам их поставил.
+const DL_MAX = 20;
+const DL_ASK = "📌 <b>Новый дедлайн или экзамен</b>\n\nНапишите дату, время (если есть) и название:\n" +
+  "<code>15.12 10:00 КР по макроэкономике</code>\n<code>25.12 Экзамен по алгебре</code>\n\nПосле этого выберете, когда напомнить: за неделю, за день, за час.";
+const DL_REM_DEF = "d,h";
+// Кнопки выбора напоминаний. Если момент напоминания уже прошёл, кнопка неактивна.
+function dlRemKb(env, r) {
+  const rem = new Set((r.rem ?? DL_REM_DEF).split(",").filter(Boolean));
+  const now = nowLocal(env), day = r.at.slice(0, 10);
+  const at19 = (shift) => new Date(Date.parse(day + "T19:00:00Z") - shift * 86400e3);
+  // «за час»: если до срока меньше часа, напоминание уйдёт сразу — поэтому неактивна, только когда прошёл сам срок
+  const atH = r.has_time ? new Date(Date.parse(r.at.replace(" ", "T") + ":00Z")) : new Date(Date.parse(day + "T23:59:00Z"));
+  const opts = [["w", "За неделю (в 19:00)", at19(7)], ["d", "За день (в 19:00)", at19(1)], ["h", r.has_time ? "За час" : "В сам день в 9:00", atH]];
+  const rows = opts.map(([k, t, when]) => [when <= now
+    ? { text: `⌛ ${t} — уже прошло`, callback_data: "dl:-" }
+    : { text: (rem.has(k) ? "✅ " : "⬜ ") + t, callback_data: `dl:r:${r.id}:${k}` }]);
+  rows.push([{ text: "Готово", callback_data: "dl:ok" }]);
+  return { inline_keyboard: rows };
+}
+function parseDeadline(env, text) {
+  const m = /^\s*(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?\s+(?:(\d{1,2})[:.](\d{2})\s+)?(.+)$/s.exec(text);
+  if (!m) throw new Error("Не понял. Пример: 15.12 10:00 КР по макроэкономике");
+  const now = nowLocal(env);
+  let y = m[3] ? Number(m[3].length === 2 ? "20" + m[3] : m[3]) : now.getUTCFullYear();
+  const mo = Number(m[2]), dd = Number(m[1]);
+  const hh = m[4] != null ? Number(m[4]) : null, mi = m[5] != null ? Number(m[5]) : 0;
+  const mk = (yy) => new Date(Date.UTC(yy, mo - 1, dd, hh ?? 23, hh != null ? mi : 59));
+  let dt = mk(y);
+  if (dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== dd || (hh != null && (hh > 23 || mi > 59))) throw new Error("Такой даты или времени не бывает.");
+  if (!m[3] && dt < now) dt = mk(++y);                // дата без года уже прошла — значит следующий год
+  if (dt < now) throw new Error("Эта дата уже прошла.");
+  if (dt - now > 400 * 86400e3) throw new Error("Слишком далеко: можно не больше чем на год вперёд.");
+  const title = m[6].replace(/[<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 100);
+  return { at: `${iso(dt)} ${hh != null ? hhmm(hh * 60 + mi) : "23:59"}`, has_time: hh != null ? 1 : 0, title };
+}
+function untilText(env, at, hasTime = 1) {
+  if (!hasTime) {                     // только дата: считаем в днях
+    const days = Math.round((Date.parse(at.slice(0, 10)) - Date.parse(iso(nowLocal(env)))) / 86400e3);
+    return days <= 0 ? "сегодня" : days === 1 ? "завтра" : `через ${days} дн.`;
+  }
+  const ms = new Date(at.replace(" ", "T") + ":00Z") - nowLocal(env);
+  if (ms <= 0) return "уже наступило";
+  const mins = Math.floor(ms / 60000), dd = Math.floor(mins / 1440), hh = Math.floor((mins % 1440) / 60), mm = mins % 60;
+  return "через " + (dd ? `${dd} дн. ${hh} ч` : hh ? `${hh} ч ${mm} мин` : `${mm} мин`);
+}
+const remText = (r) => {
+  const rem = (r.rem ?? DL_REM_DEF).split(",").filter(Boolean);
+  const names = { w: "за неделю", d: "за день", h: r.has_time ? "за час" : "утром в сам день" };
+  return rem.length ? rem.sort((a, b) => "wdh".indexOf(a) - "wdh".indexOf(b)).map((k) => names[k]).join(", ") : "без напоминаний";
+};
+const dlWhen = (r) => `${fmtDate(r.at.slice(0, 10))}${r.at.slice(0, 4) !== String(new Date().getUTCFullYear()) ? "." + r.at.slice(0, 4) : ""}${r.has_time ? " " + r.at.slice(11) : ""}`;
+async function dlList(env, chat) {
+  const { results } = await env.DB.prepare("SELECT id, title, at, has_time, rem FROM deadlines WHERE chat_id=?1 AND at >= ?2 ORDER BY at")
+    .bind(chat, `${iso(nowLocal(env))} 00:00`).all();
+  const rows = [[{ text: "➕ Добавить", callback_data: "dl:add" }]];
+  if (!results.length) return { text: "📌 <b>Мои дедлайны и экзамены</b>\n\nПока пусто. Добавьте контрольную, экзамен или сдачу работы — бот напомнит накануне и в сам день, а здесь покажет, сколько осталось.", kb: { inline_keyboard: rows } };
+  const text = "📌 <b>Мои дедлайны и экзамены</b>\n\n" + results.map((r, i) =>
+    `${i + 1}. <b>${esc(r.title)}</b>\n    ${dlWhen(r)} · ⏳ ${untilText(env, r.at, r.has_time)}\n    🔔 ${remText(r)}`).join("\n\n");
+  for (let i = 0; i < results.length; i += 4)
+    rows.push(results.slice(i, i + 4).map((r, k) => ({ text: `🔔 ${i + k + 1}`, callback_data: "dl:e:" + r.id })),
+              results.slice(i, i + 4).map((r, k) => ({ text: `🗑 ${i + k + 1}`, callback_data: "dl:x:" + r.id })));
+  return { text: text + "\n\n<i>🔔 N — когда напоминать, 🗑 N — удалить</i>", kb: { inline_keyboard: rows } };
+}
+async function dlAdd(env, chat, text) {
+  try {
+    const d = parseDeadline(env, text);
+    const c = await env.DB.prepare("SELECT COUNT(*) c FROM deadlines WHERE chat_id=?1").bind(chat).first();
+    if ((c?.c || 0) >= DL_MAX) return send(env, chat, `Можно хранить до ${DL_MAX} дедлайнов. Удалите прошедшие или ненужные в /deadlines.`);
+    const ins = await env.DB.prepare("INSERT INTO deadlines(chat_id, title, at, has_time, rem) VALUES(?1,?2,?3,?4,?5) RETURNING id")
+      .bind(chat, d.title, d.at, d.has_time, DL_REM_DEF).first();
+    await setWait(env, chat, "");
+    return send(env, chat, `✅ Добавлено: <b>${esc(d.title)}</b> — ${dlWhen(d)} (${untilText(env, d.at, d.has_time)})\n\nКогда напомнить? Можно отметить несколько:`,
+      { reply_markup: dlRemKb(env, { ...d, id: ins.id, rem: DL_REM_DEF }) });
+  } catch (e) {
+    return send(env, chat, "⚠️ " + esc(e.message) + "\n\nПопробуйте ещё раз или /deadlines");
+  }
+}
+async function dlCallback(env, cb, chat) {
+  await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
+  if (cb.data === "dl:-") return;
+  if (cb.data === "dl:ok") {
+    const v = await dlList(env, chat);
+    return tg(env, "editMessageText", { chat_id: chat, message_id: cb.message.message_id, parse_mode: "HTML", text: v.text, reply_markup: v.kb });
+  }
+  const mr = /^dl:r:(\d+):([wdh])$/.exec(cb.data);
+  if (mr) {
+    const r = await env.DB.prepare("SELECT id, at, has_time, rem FROM deadlines WHERE id=?1 AND chat_id=?2").bind(Number(mr[1]), chat).first();
+    if (!r) return;
+    const rem = new Set((r.rem ?? DL_REM_DEF).split(",").filter(Boolean));
+    rem.has(mr[2]) ? rem.delete(mr[2]) : rem.add(mr[2]);
+    r.rem = [...rem].sort().join(",");
+    await env.DB.prepare("UPDATE deadlines SET rem=?2 WHERE id=?1").bind(r.id, r.rem).run();
+    return tg(env, "editMessageReplyMarkup", { chat_id: chat, message_id: cb.message.message_id, reply_markup: dlRemKb(env, r) });
+  }
+  if (cb.data === "dl:add") { await ensureUser(env, chat); await setWait(env, chat, "dl"); return send(env, chat, DL_ASK); }
+  const me = /^dl:e:(\d+)$/.exec(cb.data);
+  if (me) {
+    const r = await env.DB.prepare("SELECT id, title, at, has_time, rem FROM deadlines WHERE id=?1 AND chat_id=?2").bind(Number(me[1]), chat).first();
+    if (!r) return;
+    return tg(env, "editMessageText", { chat_id: chat, message_id: cb.message.message_id, parse_mode: "HTML",
+      text: `🔔 <b>${esc(r.title)}</b> — ${dlWhen(r)}\nКогда напомнить?`, reply_markup: dlRemKb(env, r) });
+  }
+  const m = /^dl:x:(\d+)$/.exec(cb.data);
+  if (m) {
+    await env.DB.prepare("DELETE FROM deadlines WHERE id=?1 AND chat_id=?2").bind(Number(m[1]), chat).run();
+    await env.DB.prepare("DELETE FROM sent WHERE chat_id=?1 AND k IN (?2, ?3, ?4)").bind(chat, "dl1:" + m[1], "dl2:" + m[1], "dlw:" + m[1]).run();
+    const v = await dlList(env, chat);
+    return tg(env, "editMessageText", { chat_id: chat, message_id: cb.message.message_id, parse_mode: "HTML", text: v.text, reply_markup: v.kb });
+  }
+}
+// для cron: напоминания, которые пора отправить
+async function dlDue(env, d, m, limit) {
+  const today = iso(d), tomorrow = iso(addDays(d, 1)), week = iso(addDays(d, 7)), now = `${today} ${hhmm(m)}`, soon = m + 60 < 24 * 60 ? `${today} ${hhmm(m + 60)}` : `${tomorrow} 00:59`;
+  const { results } = await env.DB.prepare(
+    `SELECT x.* FROM (
+       SELECT dl.*, 'dlw:'||dl.id k FROM deadlines dl WHERE ?5 >= 1140 AND dl.at >= ?7 AND dl.at < ?7||'~' AND ','||COALESCE(dl.rem,'d,h')||',' LIKE '%,w,%'
+       UNION ALL
+       SELECT dl.*, 'dl1:'||dl.id k FROM deadlines dl WHERE ?5 >= 1140 AND dl.at >= ?2 AND dl.at < ?2||'~' AND ','||COALESCE(dl.rem,'d,h')||',' LIKE '%,d,%'
+       UNION ALL
+       SELECT dl.*, 'dl2:'||dl.id k FROM deadlines dl WHERE ','||COALESCE(dl.rem,'d,h')||',' LIKE '%,h,%' AND (
+         (dl.has_time=1 AND dl.at > ?3 AND dl.at <= ?4) OR (dl.has_time=0 AND ?5 >= 540 AND dl.at >= ?1 AND dl.at < ?1||'~'))
+     ) x
+     WHERE NOT EXISTS (SELECT 1 FROM sent s WHERE s.chat_id=x.chat_id AND s.k=x.k) LIMIT ?6`).bind(today, tomorrow, now, soon, m, limit, week).all();
+  const head = { dlw: "Через неделю", dl1: "Завтра", dl2: "Сегодня" };
+  return results.map((r) => ({ chat_id: r.chat_id, key: r.k,
+    text: `📌 <b>${head[r.k.slice(0, 3)]}</b>: <b>${esc(r.title)}</b>\n${dlWhen(r)} · ⏳ ${untilText(env, r.at, r.has_time)}\n\nВсе дедлайны: /deadlines` }));
+}
+
+// ---------------------------------------------------------------- Где сейчас моя пара
+async function whereNow(env, chat, g, zold) {
+  const d = nowLocal(env), today = iso(d), m = d.getUTCHours() * 60 + d.getUTCMinutes();
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM cur_lessons WHERE group_code=?1 AND date=?2 AND end_min > ?3 ORDER BY start_min, sub").bind(g, today, m).all();
+  if (!results.length) {
+    const n = await env.DB.prepare("SELECT * FROM cur_lessons WHERE group_code=?1 AND date>?2 ORDER BY date, start_min LIMIT 1").bind(g, today).first();
+    return send(env, chat, "Сегодня пар больше нет 🎉" + (n ? `\n\n⏭ Следующая — <b>${fmtDate(n.date)}</b>\n\n${lessonLine(n, zold)}` : ""));
+  }
+  const st = results[0].start_min, rows = results.filter((l) => l.start_min === st);
+  const head = st <= m ? `🟢 <b>Сейчас идёт</b> (до ${hhmm(rows[0].end_min)})` : `⏭ <b>Следующая пара</b> — через ${st - m} мин`;
+  const text = head + "\n\n" + rows.map((l) => lessonLine(l, zold)).join("\n\n");
+  const nos = [...new Set(rows.map(roomNo).filter(Boolean))];
+  if (nos.length === 1 && ROOMS[nos[0]] && text.length <= 1000) {
+    const ph = await sendPhoto(env, chat, mapUrl(nos[0]), text);
+    if (ph?.ok) return ph;
+  }
+  return send(env, chat, text + (nos.length > 1 ? `\n\nКарты: ${nos.map((n) => "/room " + n).join(", ")}` : ""));
+}
+
 async function handleMessage(env, msg) {
   const chat = msg.chat.id;
   const fl = flood(chat);
@@ -626,6 +939,20 @@ async function handleMessage(env, msg) {
     return send(env, chat, r.text ? "Сайт отвечает, анекдот найден:\n\n" + esc(r.text.slice(0, 200)) : "Не получилось: " + esc(r.err || "?"));
   }
   if (cmd === "/freerooms" || cmd === "/free") return freeCommand(env, chat, text);
+  if (cmd === "/calc") return calcStart(env, chat);
+  if (cmd === "/deadlines" || cmd === "/deadline" || cmd === "/dl") {
+    await ensureUser(env, chat);
+    if (text.split(/\s+/).length > 1) return dlAdd(env, chat, text.replace(/^\S+\s+/, ""));
+    await setWait(env, chat, "");
+    const v = await dlList(env, chat);
+    return send(env, chat, v.text, { reply_markup: v.kb });
+  }
+  // обычный текст (не команда) — ответ в диалоге калькулятора или дедлайнов
+  if (text && !text.startsWith("/")) {
+    const w = await getWait(env, chat);
+    if (w?.kind === "dl") return dlAdd(env, chat, text);
+    if (w && ["cm", "cs", "cn"].includes(w.kind)) return calcText(env, chat, w, text);
+  }
   if (cmd === "/support") return send(env, chat, "Возник вопрос или нашли ошибку в расписании? Напишите нам:", { reply_markup: supportKb });
   if (cmd === "/start" || cmd === "/group") return chooseGroup(env, chat);
   const u = await userGroup(env, chat);
@@ -660,6 +987,7 @@ async function handleMessage(env, msg) {
       .bind(g, today, m).first();
     return reply(env, chat, l ? `⏭ Ближайшая пара — <b>${fmtDate(l.date)}</b>\n\n${lessonLine(l, zold)}` : "Ближайших занятий в расписании нет.");
   }
+  if (cmd === "/where") return whereNow(env, chat, g, zold);
   if (cmd === "/room") {
     const no = (text.split(/\s+/)[1] || "").replace(/\D/g, "");
     if (!no) return send(env, chat, "Напишите номер кабинета, например: /room 507");
@@ -678,7 +1006,7 @@ async function handleMessage(env, msg) {
     return send(env, chat, NOTIFY_TEXT, { reply_markup: await notifyKeyboard(env, chat) });
   }
   return send(env, chat,
-    `Ваша группа: <b>${esc(g)}</b>\n\n/today — сегодня\n/tomorrow — завтра\n/week — неделя\n/nextweek — следующая неделя\n/next — ближайшая пара\n/group — сменить группу\n/news — подписка на новости и объявления\n/notify — настройки уведомлений\n/room 507 — карта кабинета\n/freerooms — свободные кабинеты\n/joke — анекдот дня\n/support — написать в поддержку`, { reply_markup: supportKb });
+    `Ваша группа: <b>${esc(g)}</b>\n\n/today — сегодня\n/tomorrow — завтра\n/week — неделя\n/nextweek — следующая неделя\n/next — ближайшая пара\n/group — сменить группу\n/news — подписка на новости и объявления\n/notify — настройки уведомлений\n/room 507 — карта кабинета\n/freerooms — свободные кабинеты\n/where — где сейчас моя пара\n/calc — калькулятор баллов\n/deadlines — мои дедлайны\n/joke — анекдот дня\n/support — написать в поддержку`, { reply_markup: supportKb });
 }
 
 async function handleCallback(env, cb) {
@@ -687,6 +1015,8 @@ async function handleCallback(env, cb) {
   if (cb.from?.id !== chat) return;
   if (flood(chat)) return tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text: "Слишком часто, подождите минуту" });
   if (/^f[rd](:|$)/.test(cb.data)) return freeCallback(env, cb, chat);
+  if (cb.data.startsWith("cl:")) return calcCallback(env, cb, chat);
+  if (cb.data.startsWith("dl:")) return dlCallback(env, cb, chat);
   if (cb.data?.startsWith("s:")) {
     const feed = cb.data.slice(2);
     await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
@@ -887,6 +1217,10 @@ async function tick(env) {
     const text = GREETINGS[Math.floor(Date.parse(today) / 604800000) % GREETINGS.length];
     for (const u of us) { jobs.push({ chat_id: u.chat_id, key: "mon:" + today, text }); budget--; }
   }
+  // 4а) личные дедлайны и экзамены: накануне в 19:00 и в сам день
+  if (budget > 0) {
+    for (const j of await dlDue(env, d, m, Math.min(budget, 20))) { jobs.push(j); budget--; }
+  }
   // 4б) предупреждение «в Moodle чужое расписание» — днём, один раз на группу и неделю
   if (budget > 0 && m >= 9 * 60 && m < 21 * 60) {
     const wr = await wrongGroups(env);
@@ -950,8 +1284,12 @@ async function tick(env) {
   }
   // ночная очистка (раньше стояла после отправок и срабатывала, только если в 04:00 что-то отправлялось)
   if (m === 4 * 60) {
-    await env.DB.prepare("DELETE FROM sent WHERE k NOT LIKE 'n:%' AND k NOT LIKE 'bc:%' AND k NOT LIKE 'wr:%' AND k <> 'jq' AND k NOT LIKE '%'||?1||'%'").bind(today).run();
+    await env.DB.prepare("DELETE FROM sent WHERE k NOT LIKE 'n:%' AND k NOT LIKE 'bc:%' AND k NOT LIKE 'wr:%' AND k NOT LIKE 'dl%' AND k <> 'jq' AND k NOT LIKE '%'||?1||'%'").bind(today).run();
     await env.DB.prepare("DELETE FROM sent WHERE k LIKE 'n:%' AND CAST(substr(k,3) AS INTEGER) IN (SELECT id FROM news WHERE seen < ?1)").bind(nowSec(env) - 7 * 86400).run();
+    // прошедшие дедлайны (старше 3 дней) и их отметки
+    const old = iso(addDays(d, -3));
+    await env.DB.prepare("DELETE FROM sent WHERE k LIKE 'dl%' AND CAST(substr(k,5) AS INTEGER) IN (SELECT id FROM deadlines WHERE at < ?1)").bind(old).run();
+    await env.DB.prepare("DELETE FROM deadlines WHERE at < ?1").bind(old).run();
   }
   if (!jobs.length) return;
   // длинные сообщения (неделя) уходят несколькими частями: не выходим за лимит подзапросов
@@ -995,7 +1333,7 @@ export default {
         { command: "today", description: "Расписание на сегодня" }, { command: "tomorrow", description: "На завтра" },
         { command: "week", description: "На неделю" }, { command: "nextweek", description: "Следующая неделя" },
         { command: "next", description: "Ближайшая пара" }, { command: "group", description: "Сменить группу" },
-        { command: "news", description: "Подписка на новости и объявления" }, { command: "notify", description: "Настройки уведомлений" }, { command: "room", description: "Карта кабинета: /room 507" }, { command: "freerooms", description: "Свободные кабинеты" }, { command: "joke", description: "Анекдот дня" }, { command: "info", description: "Что умеет бот" }, { command: "support", description: "Написать в поддержку" }] });
+        { command: "news", description: "Подписка на новости и объявления" }, { command: "notify", description: "Настройки уведомлений" }, { command: "room", description: "Карта кабинета: /room 507" }, { command: "freerooms", description: "Свободные кабинеты" }, { command: "where", description: "Где сейчас моя пара (с картой)" }, { command: "calc", description: "Калькулятор баллов БРС" }, { command: "deadlines", description: "Мои дедлайны и экзамены" }, { command: "joke", description: "Анекдот дня" }, { command: "info", description: "Что умеет бот" }, { command: "support", description: "Написать в поддержку" }] });
       return Response.json({ setWebhook: a, setMyCommands: b });
     }
     if (req.method === "POST" && url.pathname === "/webhook") {
