@@ -304,7 +304,22 @@ const INFO_TEXT = `<b>Что умеет Мудлик</b>
 
 // Разовая рассылка всем пользователям (по одному разу на id). Чтобы разослать новое — задайте
 // const BROADCAST = { id: "upd2", text: `...` }; (новый id), задеплойте, а после рассылки верните null.
-const BROADCAST = null;
+const BROADCAST = { id: "upd_dec09", text: `🎄 <b>Большое обновление Мудлика</b>
+
+<b>Новое:</b>
+🧮 /calc — калькулятор баллов БРС (балльно-рейтинговой системы, по которой рассчитываются оценки). Введите максимумы по пунктам и свои баллы, а бот посчитает, сколько нужно набрать на 5, 4 и 3 и возможно ли это. Предметы можно сохранить.
+📌 /deadlines — свои дедлайны и экзамены: добавляете и настраиваете их сами. Бот покажет, сколько осталось, и напомнит, когда выберете: за неделю, за день или за час.
+📍 /where — где сейчас ваша пара, с картой кабинета.
+📹 Zoom — теперь вместо кода приходит ссылка: слово «Zoom» в расписании кликабельное, а код и пароль копируются одним нажатием. Если удобнее как раньше, переключите в /notify.
+🔔 В /notify теперь можно выбрать, какие уведомления получать. Например, оставить только расписание на неделю.
+
+<b>Исправили:</b>
+😄 Сменили сайт, с которого берутся анекдоты.
+🛠 И ещё несколько мелких ошибок в расписании и уведомлениях.
+
+💬 Пожалуйста, поделитесь в открытых каналах, что нравится, а что нет, чего не хватает и что сломалось. Так Мудлик становится лучше.
+
+P.S. Разработчику бота очень приятно, что Мудликом пользуется уже больше 300 человек. Спасибо вам! 💛` };
 
 // ---------------------------------------------------------------- Анекдот дня
 // Раз в сутки в 9:00 присылаем один случайный анекдот из категории «Бородатые анекдоты» (smeshnye-anekdoty.com, ~30 страниц по 30).
@@ -925,18 +940,6 @@ async function handleMessage(env, msg) {
   if (cmd === "/joke" || cmd === "/anekdot") {
     const j = await env.DB.prepare("SELECT text FROM jokes WHERE day NOT LIKE 'p:%' ORDER BY day DESC LIMIT 1").first();
     return send(env, chat, j ? jokeText(j.text) : "Анекдотов пока нет. Загляните завтра после 9:00.");
-  }
-  if (cmd === "/jokedebug") {   // скрытая диагностика анекдотов
-    const g = async (k) => (await env.DB.prepare("SELECT v FROM meta WHERE k=?1").bind(k).first())?.v || "—";
-    const pool = (await env.DB.prepare("SELECT COUNT(*) c FROM jokes WHERE day LIKE 'p:%'").first())?.c || 0;
-    const last = (await env.DB.prepare("SELECT day FROM jokes WHERE day NOT LIKE 'p:%' ORDER BY day DESC LIMIT 1").first())?.day || "—";
-    const yes = (await env.DB.prepare("SELECT COUNT(*) c FROM users WHERE jokes=1").first())?.c || 0;
-    const ask = (await env.DB.prepare("SELECT COUNT(*) c FROM users WHERE jokes IS NULL AND COALESCE(fun_off,0)=0").first())?.c || 0;
-    return send(env, chat, `Анекдоты\nпоследний: ${last}\nисточник: ${await g("joke_src")}\nизвинения: ${await g("sorry_err")}\nпопытка: ${await g("joke_try")}\nотправка: ${await g("jk_done")}\nпул: ${pool}\nсогласились: ${yes}, без ответа: ${ask}`);
-  }
-  if (cmd === "/jokenow") {     // скрытая проверка: пробуем достать анекдот с сайта прямо сейчас (ничего не сохраняем)
-    const r = await fetchJoke(new Set());
-    return send(env, chat, r.text ? "Сайт отвечает, анекдот найден:\n\n" + esc(r.text.slice(0, 200)) : "Не получилось: " + esc(r.err || "?"));
   }
   if (cmd === "/freerooms" || cmd === "/free") return freeCommand(env, chat, text);
   if (cmd === "/calc") return calcStart(env, chat);
