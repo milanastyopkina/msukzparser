@@ -304,22 +304,13 @@ const INFO_TEXT = `<b>Что умеет Мудлик</b>
 
 // Разовая рассылка всем пользователям (по одному разу на id). Чтобы разослать новое — задайте
 // const BROADCAST = { id: "upd2", text: `...` }; (новый id), задеплойте, а после рассылки верните null.
-const BROADCAST = { id: "upd_dec09", text: `🎄 <b>Большое обновление Мудлика</b>
+// until (необязательно) — последний день рассылки: после него новые пользователи её уже не получат
+const BROADCAST = { id: "kz_dec16", until: "2026-12-16", text: `🇰🇿 <b>С Днём Независимости Республики Казахстан!</b>
 
-<b>Новое:</b>
-🧮 /calc — калькулятор баллов БРС (балльно-рейтинговой системы, по которой рассчитываются оценки). Введите максимумы по пунктам и свои баллы, а бот посчитает, сколько нужно набрать на 5, 4 и 3 и возможно ли это. Предметы можно сохранить.
-📌 /deadlines — свои дедлайны и экзамены: добавляете и настраиваете их сами. Бот покажет, сколько осталось, и напомнит, когда выберете: за неделю, за день или за час.
-📍 /where — где сейчас ваша пара, с картой кабинета.
-📹 Zoom — теперь вместо кода приходит ссылка: слово «Zoom» в расписании кликабельное, а код и пароль копируются одним нажатием. Если удобнее как раньше, переключите в /notify.
-🔔 В /notify теперь можно выбрать, какие уведомления получать. Например, оставить только расписание на неделю.
+Желаю процветания, стабильности, новых амбициозных проектов и больших побед нам и нашей стране.
 
-<b>Исправили:</b>
-😄 Сменили сайт, с которого берутся анекдоты.
-🛠 И ещё несколько мелких ошибок в расписании и уведомлениях.
-
-💬 Пожалуйста, поделитесь в открытых каналах, что нравится, а что нет, чего не хватает и что сломалось. Так Мудлик становится лучше.
-
-P.S. Разработчику бота очень приятно, что Мудликом пользуется уже больше 300 человек. Спасибо вам! 💛` };
+Алға, Қазақстан! 🇰🇿` };
+const bcActive = (today) => !!BROADCAST && (!BROADCAST.until || today <= BROADCAST.until);
 
 // ---------------------------------------------------------------- Анекдот дня
 // Раз в сутки в 9:00 присылаем один случайный анекдот из категории «Бородатые анекдоты» (smeshnye-anekdoty.com, ~30 страниц по 30).
@@ -928,9 +919,211 @@ async function whereNow(env, chat, g, zold) {
   return send(env, chat, text + (nos.length > 1 ? `\n\nКарты: ${nos.map((n) => "/room " + n).join(", ")}` : ""));
 }
 
+// ================================================================ Тайный Санта (новогодний ивент)
+// Даты — по Астане. Все этапы идут сами по cron; управлять ничем не нужно, кроме проверки поздравлений (/santa_review).
+//  invite  — приглашение всем (днём 11:00–20:00), запись до joinTo включительно
+//  draw    — в 10:00 жеребьёвка: случайная цепочка, каждый дарит одному и получает от одного
+//  draw…writeTo — пишут поздравления; напоминания тем, кто не написал: за 3, 2 и 1 день до рассылки (в 15:00)
+//  deliver — с 12:00 рассылка одобренных поздравлений; кому Санта не написал или поздравление отклонено — поздравление от Мудлика
+//  lastCall — до 12:00 ждём ещё не проверенные поздравления, потом вместо них тоже поздравление от Мудлика
+// Проверка: админ (секрет ADMIN_ID = ваш chat_id, узнать — /myid) открывает /santa_review и одобряет или отклоняет.
+const SANTA = { invite: "2026-12-16", joinTo: "2026-12-22", draw: "2026-12-23", writeTo: "2026-12-29", deliver: "2026-12-30", lastCall: "2026-12-31",
+  remind: ["2026-12-27", "2026-12-28", "2026-12-29"] };
+// Поздравления от Мудлика для тех, кому Санта не написал (одно случайное). Замените своими.
+const SANTA_FALLBACK = [
+  "С наступающим Новым годом! Пусть сессия сдастся легко, пары начинаются не раньше, чем хочется, а в новом году будет больше поводов радоваться. Мудлик желает тебе тепла, вдохновения и только приятных уведомлений! 🎄",
+  "Тайный Санта немного заблудился в метели, поэтому поздравляет Мудлик! Пусть новый год принесёт хорошие оценки, верных друзей и много свободных окон между парами. С праздником! ❄️",
+];
+const SANTA_INVITE = "🎅 <b>Тайный Санта в Мудлике!</b>\n\n" +
+  "Это <b>не про подарки</b> — ничего покупать не нужно. Каждый участник просто <b>напишет поздравление словами</b> случайному студенту КФ МГУ, а сам получит поздравление от кого-то другого.\n\n" +
+  "Как это будет:\n" +
+  `• до ${"22.12"} — записываетесь и, если хотите, пишете пару слов о себе, чтобы Санте было легче придумать поздравление\n` +
+  "• 23.12 — бот пришлёт номер вашего подопечного и то, что он написал о себе\n" +
+  "• до 29.12 — пишете ему тёплое поздравление (можно с картинкой)\n" +
+  "• 30–31.12 — все поздравления придут адресатам. Санта остаётся тайным!\n\n" +
+  "Участвуете?";
+const SANTA_JOIN_KB = { inline_keyboard: [[{ text: "🎅 Участвую", callback_data: "sn:join" }, { text: "Нет, спасибо", callback_data: "sn:no" }]] };
+const santaPhase = (today) => (today < SANTA.invite ? "pre" : today <= SANTA.joinTo ? "join" : today < SANTA.draw ? "wait"
+  : today <= SANTA.writeTo ? "write" : today <= SANTA.lastCall ? "deliver" : "over");
+const isAdmin = (env, chat) => env.ADMIN_ID && String(chat) === String(env.ADMIN_ID).trim();
+const ddmm = (d) => `${d.slice(8)}.${d.slice(5, 7)}`;
+
+async function santaStatus(env, chat) {
+  const today = iso(nowLocal(env)), ph = santaPhase(today);
+  if (ph === "pre") return { text: `🎅 Тайный Санта начнётся ${ddmm(SANTA.invite)}. Бот пришлёт приглашение.` };
+  if (ph === "over") return { text: "🎅 Тайный Санта в этом году завершён. С Новым годом! 🎄" };
+  const me = await env.DB.prepare("SELECT * FROM santa WHERE chat_id=?1").bind(chat).first();
+  if (!me) {
+    if (ph === "join") return { text: SANTA_INVITE, kb: SANTA_JOIN_KB };
+    return { text: "🎅 Запись на Тайного Санту уже закрыта. В следующий раз обязательно!" };
+  }
+  if (ph === "join" || ph === "wait")
+    return { text: `🎅 Вы участвуете в Тайном Санте!\n\nО себе: ${me.about ? "<i>" + esc(me.about) + "</i>" : "не написано"}\n\n${ddmm(SANTA.draw)} бот пришлёт номер вашего подопечного.`,
+      kb: ph === "join" ? { inline_keyboard: [[{ text: "✏️ Написать о себе", callback_data: "sn:about" }], [{ text: "Выйти из игры", callback_data: "sn:leave" }]] } : undefined };
+  const ward = me.ward ? await env.DB.prepare("SELECT num, about FROM santa WHERE chat_id=?1").bind(me.ward).first() : null;
+  if (!ward && !(await env.DB.prepare("SELECT 1 FROM meta WHERE k='santa_drawn'").first()))
+    return { text: `🎅 Вы участвуете! Жеребьёвка ${ddmm(SANTA.draw)} в 10:00 — бот пришлёт номер подопечного.` };
+  if (!ward) return { text: "🎅 Вы записаны, но жеребьёвка вас не включила (участников оказалось слишком мало). С Новым годом! 🎄" };
+  const st = { none: "ещё не написано", pending: "написано, ждёт проверки", ok: "✅ проверено, придёт адресату " + ddmm(SANTA.deliver), rejected: ph === "write" ? "❌ не прошло проверку — перепишите, пожалуйста" : "❌ не прошло проверку" }[me.status || "none"];
+  const canWrite = ph === "write";
+  return { text: `🎅 <b>Ваш подопечный — участник №${ward.num}</b>\nО себе: ${ward.about ? "<i>" + esc(ward.about) + "</i>" : "ничего не написал"}\n\n` +
+      `Ваше поздравление: ${st}` + (me.text ? `\n\n<i>${esc(me.text)}</i>${me.photo ? "\n🖼 с картинкой" : ""}` : "") +
+      (canWrite ? `\n\nНапишите поздравление словами до ${ddmm(SANTA.writeTo)} включительно. Подарки не нужны!` : ""),
+    kb: canWrite ? { inline_keyboard: [[{ text: me.text ? "✏️ Переписать поздравление" : "✍️ Написать поздравление", callback_data: "sn:write" }]] } : undefined };
+}
+async function santaCommand(env, chat) {
+  const v = await santaStatus(env, chat);
+  return send(env, chat, v.text, v.kb ? { reply_markup: v.kb } : {});
+}
+// Ответы текстом/картинкой: «о себе» (sa) и поздравление (sg)
+async function santaText(env, chat, w, msg) {
+  const text = (msg.text || msg.caption || "").replace(/[<>]/g, "").trim();
+  const ph = santaPhase(iso(nowLocal(env)));
+  if (w.kind === "sa") {
+    if (ph !== "join") { await setWait(env, chat, ""); return send(env, chat, "Запись уже закрыта, описание менять нельзя."); }
+    if (!text) return send(env, chat, "Напишите пару слов текстом.");
+    await env.DB.prepare("UPDATE santa SET about=?2 WHERE chat_id=?1").bind(chat, text.slice(0, 300)).run();
+    await setWait(env, chat, "");
+    return santaCommand(env, chat);
+  }
+  if (w.kind === "sg") {
+    const me = await env.DB.prepare("SELECT ward, status FROM santa WHERE chat_id=?1").bind(chat).first();
+    if (!me?.ward || ph !== "write") {
+      await setWait(env, chat, ""); return send(env, chat, "Сейчас писать поздравление уже нельзя. /santa");
+    }
+    const photo = msg.photo?.length ? msg.photo[msg.photo.length - 1].file_id : null;
+    const lim = photo ? 900 : 2000;
+    if (!text && !photo) return send(env, chat, "Пришлите поздравление текстом (можно с картинкой — тогда текст подписью к ней).");
+    if (text.length > lim) return send(env, chat, `Слишком длинно: ${text.length} символов, можно до ${lim}${photo ? " (подпись к картинке)" : ""}. Сократите, пожалуйста.`);
+    await env.DB.prepare("UPDATE santa SET text=?2, photo=?3, status='pending' WHERE chat_id=?1").bind(chat, text, photo).run();
+    await setWait(env, chat, "");
+    return send(env, chat, `🎅 Поздравление сохранено! Его проверят и ${ddmm(SANTA.deliver)} отправят вашему подопечному. До ${ddmm(SANTA.writeTo)} можно переписать: /santa`);
+  }
+}
+async function santaCallback(env, cb, chat) {
+  await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
+  const d = cb.data, today = iso(nowLocal(env)), ph = santaPhase(today);
+  if (d === "sn:join") {
+    if (ph !== "join") return send(env, chat, "Запись уже закрыта.");
+    await ensureUser(env, chat);
+    await env.DB.prepare("INSERT OR IGNORE INTO santa(chat_id, joined) VALUES(?1, ?2)").bind(chat, nowSec(env)).run();
+    await setWait(env, chat, "sa");
+    return send(env, chat, "🎉 Вы в игре!\n\nНапишите пару слов о себе, чтобы Санте было проще придумать поздравление: чем увлекаетесь, что любите. Имя и группу писать не обязательно.\n\n<i>Или пропустите — можно вернуться позже через /santa</i>",
+      { reply_markup: { inline_keyboard: [[{ text: "Пропустить", callback_data: "sn:skip" }]] } });
+  }
+  if (d === "sn:no") return tg(env, "editMessageReplyMarkup", { chat_id: chat, message_id: cb.message.message_id, reply_markup: { inline_keyboard: [] } });
+  if (d === "sn:skip") { await setWait(env, chat, ""); return santaCommand(env, chat); }
+  if (d === "sn:about") { if (ph !== "join") return; await setWait(env, chat, "sa"); return send(env, chat, "Напишите пару слов о себе (до 300 символов):"); }
+  if (d === "sn:leave") {
+    if (ph !== "join") return send(env, chat, "Выйти уже нельзя: жеребьёвка прошла.");
+    await env.DB.prepare("DELETE FROM santa WHERE chat_id=?1").bind(chat).run();
+    return send(env, chat, "Вы вышли из Тайного Санты. Передумаете — /santa");
+  }
+  if (d === "sn:write") {
+    await setWait(env, chat, "sg");
+    return send(env, chat, "✍️ Напишите поздравление следующим сообщением. Можно прислать картинку с подписью.\n\n" +
+      "Напоминаем: это <b>не подарок</b>, а тёплые слова. Пожелайте что-то от души — можно опираться на то, что подопечный написал о себе.");
+  }
+  if (d === "sn:ty") {                                   // получатель благодарит своего Санту
+    const s = await env.DB.prepare("SELECT chat_id, thanked FROM santa WHERE ward=?1").bind(chat).first();
+    await tg(env, "editMessageReplyMarkup", { chat_id: chat, message_id: cb.message.message_id, reply_markup: { inline_keyboard: [] } });
+    if (!s || s.thanked) return;
+    await env.DB.prepare("UPDATE santa SET thanked=1 WHERE chat_id=?1").bind(s.chat_id).run();
+    await send(env, s.chat_id, "🎁 Ваш подопечный прочитал поздравление и говорит вам: <b>спасибо, Санта!</b> 🎄");
+    return send(env, chat, "Санта получил ваше «спасибо» 💛");
+  }
+  // проверка админом
+  const m = /^sn:(ok|rej):(-?\d+)$/.exec(d);
+  if (m && isAdmin(env, chat)) {
+    const st = m[1] === "ok" ? "ok" : "rejected";
+    await env.DB.prepare("UPDATE santa SET status=?2 WHERE chat_id=?1 AND status='pending'").bind(Number(m[2]), st).run();
+    if (st === "rejected" && ph === "write") await send(env, Number(m[2]), `🎅 Ваше поздравление не прошло проверку. Пожалуйста, перепишите его по-доброму до ${ddmm(SANTA.writeTo)}: /santa`);
+    await tg(env, "editMessageReplyMarkup", { chat_id: chat, message_id: cb.message.message_id, reply_markup: { inline_keyboard: [] } });
+    return santaReview(env, chat);
+  }
+}
+async function santaReview(env, chat) {
+  const c = await env.DB.prepare("SELECT COUNT(*) n FROM santa WHERE status='pending'").first();
+  const r = await env.DB.prepare("SELECT s.chat_id, s.num, s.text, s.photo, w.num wnum FROM santa s LEFT JOIN santa w ON w.chat_id=s.ward WHERE s.status='pending' ORDER BY s.chat_id LIMIT 1").first();
+  if (!r) return send(env, chat, "✅ Все поздравления проверены.");
+  const cap = `На проверке: ${c.n}\n№${r.num} → №${r.wnum}\n\n${esc(r.text || "")}`;
+  const kb = { inline_keyboard: [[{ text: "✅ Одобрить", callback_data: `sn:ok:${r.chat_id}` }, { text: "❌ Отклонить", callback_data: `sn:rej:${r.chat_id}` }]] };
+  if (r.photo) { const p = await sendPhoto(env, chat, r.photo, cap, { reply_markup: kb }); if (p?.ok) return p; }
+  return send(env, chat, cap, { reply_markup: kb });
+}
+async function santaStats(env, chat) {
+  const r = await env.DB.prepare(`SELECT COUNT(*) всего, SUM(about IS NOT NULL) о_себе, SUM(status IS NOT NULL AND status<>'none') написали,
+    SUM(status='pending') ждут, SUM(status='ok') одобрено, SUM(status='rejected') отклонено, SUM(thanked=1) спасибо FROM santa`).first();
+  return send(env, chat, "🎅 Тайный Санта\n" + Object.entries(r).map(([k, v]) => `${k.replace("_", " ")}: ${v ?? 0}`).join("\n"));
+}
+// жеребьёвка: случайная цепочка; номера участников тоже случайные (не совпадают с порядком цепочки)
+async function santaDraw(env) {
+  const { results } = await env.DB.prepare("SELECT chat_id FROM santa").all();
+  const ids = results.map((r) => r.chat_id);
+  const shuf = (a) => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+  if (ids.length >= 2) {
+    const chain = shuf(ids), nums = shuf(ids);
+    const numOf = new Map(nums.map((id, i) => [id, i + 1]));
+    const st = chain.map((id, i) => env.DB.prepare("UPDATE santa SET ward=?2, num=?3 WHERE chat_id=?1").bind(id, chain[(i + 1) % chain.length], numOf.get(id)));
+    for (let i = 0; i < st.length; i += 50) await env.DB.batch(st.slice(i, i + 50));
+  }
+  await env.DB.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES('santa_drawn', ?1)").bind(String(ids.length)).run();
+}
+// шаг cron: возвращает задания на отправку
+async function santaJobs(env, d, m, budget, bcKey = "") {
+  const today = iso(d), ph = santaPhase(today), jobs = [];
+  if (ph === "pre" || ph === "over" || budget <= 0) return jobs;
+  const lim = Math.min(budget, 20);
+  if (ph === "join" && m >= 11 * 60 && m < 20 * 60) {                         // приглашение
+    const { results } = await env.DB.prepare(`SELECT u.chat_id FROM users u WHERE u.notify=1 AND COALESCE(u.fun_off,0)=0
+      AND NOT EXISTS (SELECT 1 FROM santa s WHERE s.chat_id=u.chat_id)
+      AND NOT EXISTS (SELECT 1 FROM sent x WHERE x.chat_id=u.chat_id AND x.k='sv:inv')
+      AND (?2 = '' OR EXISTS (SELECT 1 FROM sent y WHERE y.chat_id=u.chat_id AND y.k=?2)) LIMIT ?1`).bind(lim, bcKey).all();
+    for (const u of results) jobs.push({ chat_id: u.chat_id, key: "sv:inv", text: SANTA_INVITE, extra: { reply_markup: SANTA_JOIN_KB } });
+    return jobs;
+  }
+  if (ph === "write" && m >= 10 * 60) {
+    if (!(await env.DB.prepare("SELECT 1 FROM meta WHERE k='santa_drawn'").first())) { await santaDraw(env); return jobs; }
+    // сообщение Санте о подопечном
+    const { results } = await env.DB.prepare(`SELECT s.chat_id, w.num, w.about FROM santa s JOIN santa w ON w.chat_id=s.ward
+      WHERE NOT EXISTS (SELECT 1 FROM sent x WHERE x.chat_id=s.chat_id AND x.k='sv:ward') LIMIT ?1`).bind(lim).all();
+    for (const r of results) jobs.push({ chat_id: r.chat_id, key: "sv:ward",
+      text: `🎅 <b>Жеребьёвка прошла!</b>\n\nВаш подопечный — <b>участник №${r.num}</b>\nО себе: ${r.about ? "<i>" + esc(r.about) + "</i>" : "ничего не написал — придётся проявить фантазию 🙂"}\n\n` +
+        `Напишите ему поздравление словами (подарки не нужны!) до ${ddmm(SANTA.writeTo)} включительно. ${ddmm(SANTA.deliver)} бот отправит его адресату, а вы останетесь тайным.`,
+      extra: { reply_markup: { inline_keyboard: [[{ text: "✍️ Написать поздравление", callback_data: "sn:write" }]] } } });
+    if (jobs.length) return jobs;
+    // напоминания тем, кто ещё не написал (или чьё отклонено)
+    const ri = SANTA.remind.indexOf(today);
+    if (ri >= 0 && m >= 15 * 60) {
+      const left = SANTA.remind.length - ri;
+      const { results: rs } = await env.DB.prepare(`SELECT chat_id FROM santa WHERE ward IS NOT NULL AND COALESCE(status,'none') IN ('none','rejected')
+        AND NOT EXISTS (SELECT 1 FROM sent x WHERE x.chat_id=santa.chat_id AND x.k=?1) LIMIT ?2`).bind("sv:r" + today, lim).all();
+      for (const r of rs) jobs.push({ chat_id: r.chat_id, key: "sv:r" + today,
+        text: `🎅 Напоминание: ваш подопечный ждёт поздравления! ${left === 1 ? "Сегодня последний день" : `Осталось ${left} дн.`} — достаточно пары тёплых слов.`,
+        extra: { reply_markup: { inline_keyboard: [[{ text: "✍️ Написать поздравление", callback_data: "sn:write" }]] } } });
+    }
+    return jobs;
+  }
+  if (ph === "deliver" && m >= 12 * 60) {
+    // одобренные — сразу; остальные — поздравление от Мудлика (не написано/отклонено — сразу, на проверке — ждём до lastCall 12:00)
+    const late = today >= SANTA.lastCall;
+    const { results } = await env.DB.prepare(`SELECT s.ward rcp, s.text, s.photo, s.status FROM santa s WHERE s.ward IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM sent x WHERE x.chat_id=s.ward AND x.k='sv:dl')
+      AND (s.status='ok' OR COALESCE(s.status,'none') IN ('none','rejected') OR ?1=1) LIMIT ?2`).bind(late ? 1 : 0, lim).all();
+    const ty = { inline_keyboard: [[{ text: "🙏 Спасибо, Санта!", callback_data: "sn:ty" }]] };
+    for (const r of results) {
+      if (r.status === "ok") {
+        const text = "🎅 <b>Вам поздравление от Тайного Санты!</b>\n\n" + esc(r.text || "");
+        jobs.push(r.photo ? { chat_id: r.rcp, key: "sv:dl", photo: r.photo, text, extra: { reply_markup: ty } } : { chat_id: r.rcp, key: "sv:dl", text, extra: { reply_markup: ty } });
+      } else jobs.push({ chat_id: r.rcp, key: "sv:dl", text: "🎄 <b>С Новым годом!</b>\n\n" + SANTA_FALLBACK[Math.floor(Math.random() * SANTA_FALLBACK.length)] + "\n\n<i>Мудлик</i>" });
+    }
+  }
+  return jobs;
+}
+
 // ---------------------------------------------------------------- Счётчик команд (для итогов года)
 // usage: сколько раз каждый пользователь вызывал каждую команду. Только известные команды, синонимы сводятся к одной.
-const USAGE_CMDS = new Set(["/start", "/group", "/today", "/tomorrow", "/week", "/nextweek", "/next", "/where", "/room", "/freerooms",
+const USAGE_CMDS = new Set(["/santa", "/start", "/group", "/today", "/tomorrow", "/week", "/nextweek", "/next", "/where", "/room", "/freerooms",
   "/notify", "/news", "/joke", "/calc", "/deadlines", "/info", "/support"]);
 const USAGE_ALIAS = { "/help": "/info", "/anekdot": "/joke", "/free": "/freerooms", "/deadline": "/deadlines", "/dl": "/deadlines" };
 async function countUsage(env, chat, cmd) {
@@ -947,6 +1140,10 @@ async function handleMessage(env, msg) {
   if (fl === "drop") return;
   if (fl === "warn") return send(env, chat, "Слишком много запросов. Подождите минуту.");
   const text = (msg.text || "").trim();
+  if (msg.photo) {                                       // картинки принимаем только как поздравление Тайного Санты
+    const w = await getWait(env, chat);
+    return w?.kind === "sg" ? santaText(env, chat, w, msg) : send(env, chat, "Картинки бот принимает только для поздравления Тайного Санты: /santa");
+  }
   const cmd = text.split(/[\s@]/)[0].toLowerCase();
   await countUsage(env, chat, cmd);
   if (cmd === "/info" || cmd === "/help") return send(env, chat, INFO_TEXT, { reply_markup: supportKb });
@@ -957,6 +1154,10 @@ async function handleMessage(env, msg) {
   }
   if (cmd === "/freerooms" || cmd === "/free") return freeCommand(env, chat, text);
   if (cmd === "/calc") return calcStart(env, chat);
+  if (cmd === "/santa") return santaCommand(env, chat);
+  if (cmd === "/myid") return send(env, chat, `Ваш chat_id: <code>${chat}</code>`);
+  if (cmd === "/santa_review" && isAdmin(env, chat)) return santaReview(env, chat);
+  if (cmd === "/santa_stats" && isAdmin(env, chat)) return santaStats(env, chat);
   if (cmd === "/deadlines" || cmd === "/deadline" || cmd === "/dl") {
     await ensureUser(env, chat);
     if (text.split(/\s+/).length > 1) return dlAdd(env, chat, text.replace(/^\S+\s+/, ""));
@@ -969,6 +1170,7 @@ async function handleMessage(env, msg) {
     const w = await getWait(env, chat);
     if (w?.kind === "dl") return dlAdd(env, chat, text);
     if (w && ["cm", "cs", "cn"].includes(w.kind)) return calcText(env, chat, w, text);
+    if (w && ["sa", "sg"].includes(w.kind)) return santaText(env, chat, w, msg);
   }
   if (cmd === "/support") return send(env, chat, "Возник вопрос или нашли ошибку в расписании? Напишите нам:", { reply_markup: supportKb });
   if (cmd === "/start" || cmd === "/group") return chooseGroup(env, chat);
@@ -1034,6 +1236,7 @@ async function handleCallback(env, cb) {
   if (/^f[rd](:|$)/.test(cb.data)) return freeCallback(env, cb, chat);
   if (cb.data.startsWith("cl:")) return calcCallback(env, cb, chat);
   if (cb.data.startsWith("dl:")) return dlCallback(env, cb, chat);
+  if (cb.data.startsWith("sn:")) return santaCallback(env, cb, chat);
   if (cb.data?.startsWith("s:")) {
     const feed = cb.data.slice(2);
     await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
@@ -1238,6 +1441,8 @@ async function tick(env) {
   if (budget > 0) {
     for (const j of await dlDue(env, d, m, Math.min(budget, 20))) { jobs.push(j); budget--; }
   }
+  // 4в) Тайный Санта
+  if (budget > 0) for (const j of await santaJobs(env, d, m, budget, bcActive(today) ? "bc:" + BROADCAST.id : "")) { jobs.push(j); budget--; }
   // 4б) предупреждение «в Moodle чужое расписание» — днём, один раз на группу и неделю
   if (budget > 0 && m >= 9 * 60 && m < 21 * 60) {
     const wr = await wrongGroups(env);
@@ -1255,7 +1460,7 @@ async function tick(env) {
     }
   }
   // 5) разовая рассылка (ниже по приоритету, чем всё остальное)
-  if (budget > 0 && BROADCAST) {   // ночью (22:00–08:00) уходит без звука
+  if (budget > 0 && bcActive(today)) {   // ночью (22:00–08:00) уходит без звука
     const { results: us } = await env.DB.prepare(
       `SELECT u.chat_id FROM users u WHERE u.notify=1
          AND NOT EXISTS (SELECT 1 FROM sent s WHERE s.chat_id=u.chat_id AND s.k=?1) LIMIT ?2`).bind("bc:" + BROADCAST.id, Math.min(budget, 20)).all();
@@ -1301,7 +1506,7 @@ async function tick(env) {
   }
   // ночная очистка (раньше стояла после отправок и срабатывала, только если в 04:00 что-то отправлялось)
   if (m === 4 * 60) {
-    await env.DB.prepare("DELETE FROM sent WHERE k NOT LIKE 'n:%' AND k NOT LIKE 'bc:%' AND k NOT LIKE 'wr:%' AND k NOT LIKE 'dl%' AND k <> 'jq' AND k NOT LIKE '%'||?1||'%'").bind(today).run();
+    await env.DB.prepare("DELETE FROM sent WHERE k NOT LIKE 'n:%' AND k NOT LIKE 'bc:%' AND k NOT LIKE 'wr:%' AND k NOT LIKE 'dl%' AND k NOT LIKE 'sv:%' AND k <> 'jq' AND k NOT LIKE '%'||?1||'%'").bind(today).run();
     await env.DB.prepare("DELETE FROM sent WHERE k LIKE 'n:%' AND CAST(substr(k,3) AS INTEGER) IN (SELECT id FROM news WHERE seen < ?1)").bind(nowSec(env) - 7 * 86400).run();
     // прошедшие дедлайны (старше 3 дней) и их отметки
     const old = iso(addDays(d, -3));
@@ -1321,8 +1526,8 @@ async function tick(env) {
     await Promise.all(jobs.slice(i, i + 10).map(async (j) => {
       let r;
       if (j.photo) {
-        r = await sendPhoto(env, j.chat_id, j.photo, j.text);
-        if (!r?.ok && r?.error_code === 400) r = await send(env, j.chat_id, j.text);   // картинка недоступна — шлём обычный текст
+        r = await sendPhoto(env, j.chat_id, j.photo, j.text, j.extra || {});
+        if (!r?.ok && r?.error_code === 400) r = await send(env, j.chat_id, j.text, j.extra || {});   // картинка недоступна — шлём обычный текст
       } else r = await send(env, j.chat_id, j.text, j.extra || {});
       const c = r?.error_code ?? 0;
       if (r?.ok) return;
@@ -1350,7 +1555,7 @@ export default {
         { command: "today", description: "Расписание на сегодня" }, { command: "tomorrow", description: "На завтра" },
         { command: "week", description: "На неделю" }, { command: "nextweek", description: "Следующая неделя" },
         { command: "next", description: "Ближайшая пара" }, { command: "group", description: "Сменить группу" },
-        { command: "news", description: "Подписка на новости и объявления" }, { command: "notify", description: "Настройки уведомлений" }, { command: "room", description: "Карта кабинета: /room 507" }, { command: "freerooms", description: "Свободные кабинеты" }, { command: "where", description: "Где сейчас моя пара (с картой)" }, { command: "calc", description: "Калькулятор баллов БРС" }, { command: "deadlines", description: "Мои дедлайны и экзамены" }, { command: "joke", description: "Анекдот дня" }, { command: "info", description: "Что умеет бот" }, { command: "support", description: "Написать в поддержку" }] });
+        { command: "news", description: "Подписка на новости и объявления" }, { command: "notify", description: "Настройки уведомлений" }, { command: "room", description: "Карта кабинета: /room 507" }, { command: "freerooms", description: "Свободные кабинеты" }, { command: "where", description: "Где сейчас моя пара (с картой)" }, { command: "calc", description: "Калькулятор баллов БРС" }, { command: "deadlines", description: "Мои дедлайны и экзамены" }, { command: "santa", description: "Тайный Санта 🎅" }, { command: "joke", description: "Анекдот дня" }, { command: "info", description: "Что умеет бот" }, { command: "support", description: "Написать в поддержку" }] });
       return Response.json({ setWebhook: a, setMyCommands: b });
     }
     if (req.method === "POST" && url.pathname === "/webhook") {
@@ -1363,7 +1568,7 @@ export default {
         if (msg?.chat && msg.chat.type !== "private") {
           // бот работает только в личке: из групп и каналов выходим, чтобы его не использовали для спама
           if (msg.chat.type === "group" || msg.chat.type === "supergroup") await tg(env, "leaveChat", { chat_id: msg.chat.id });
-        } else if (typeof msg?.text === "string" && msg.text.length <= 1000) await handleMessage(env, msg);
+        } else if ((typeof msg?.text === "string" && msg.text.length <= 2200) || (msg?.photo && (msg.caption || "").length <= 1024)) await handleMessage(env, msg);
         else if (up?.callback_query) await handleCallback(env, up.callback_query);
       } catch (e) { console.log("update error", e?.message); } // всегда 200, иначе Telegram будет слать то же обновление снова
       return new Response("ok");
