@@ -952,6 +952,9 @@ const SANTA_INVITE = "🎅 <b>Тайный Санта в Мудлике!</b>\n\n
   "• до 29.12 — пишете ему тёплое поздравление (можно с картинкой)\n" +
   "• 30–31.12 — все поздравления придут адресатам. Санта остаётся тайным!\n\n" +
   "Участвуете?";
+const SANTA_LAST_CALL = "🎅 <b>Сегодня последний день записи на Тайного Санту!</b>\n\n" +
+  "Напоминаем: это не про подарки. Вы просто напишете тёплое поздравление случайному студенту КФ МГУ и сами получите поздравление 30–31 декабря.\n\n" +
+  "Завтра в 10:00 жеребьёвка, после неё записаться уже не получится. Участвуете?";
 const SANTA_JOIN_KB = { inline_keyboard: [[{ text: "🎅 Участвую", callback_data: "sn:join" }, { text: "Нет, спасибо", callback_data: "sn:no" }]] };
 const santaPhase = (today) => (today < SANTA.invite ? "pre" : today <= SANTA.joinTo ? "join" : today < SANTA.draw ? "wait"
   : today <= SANTA.writeTo ? "write" : today <= SANTA.lastCall ? "deliver" : "over");
@@ -1090,6 +1093,14 @@ async function santaJobs(env, d, m, budget, bcKey = "") {
       AND NOT EXISTS (SELECT 1 FROM sent x WHERE x.chat_id=u.chat_id AND x.k='sv:inv')
       AND (?2 = '' OR EXISTS (SELECT 1 FROM sent y WHERE y.chat_id=u.chat_id AND y.k=?2)) LIMIT ?1`).bind(lim, bcKey).all();
     for (const u of results) jobs.push({ chat_id: u.chat_id, key: "sv:inv", text: SANTA_INVITE, extra: { reply_markup: SANTA_JOIN_KB } });
+    // в последний день записи — одно напоминание всем, кто ещё не записался
+    if (today === SANTA.joinTo && jobs.length < lim) {
+      const { results: rs } = await env.DB.prepare(`SELECT u.chat_id FROM users u WHERE u.notify=1 AND COALESCE(u.fun_off,0)=0
+        AND NOT EXISTS (SELECT 1 FROM santa s WHERE s.chat_id=u.chat_id)
+        AND EXISTS (SELECT 1 FROM sent x WHERE x.chat_id=u.chat_id AND x.k='sv:inv')
+        AND NOT EXISTS (SELECT 1 FROM sent x WHERE x.chat_id=u.chat_id AND x.k='sv:inv2') LIMIT ?1`).bind(lim - jobs.length).all();
+      for (const u of rs) jobs.push({ chat_id: u.chat_id, key: "sv:inv2", text: SANTA_LAST_CALL, extra: { reply_markup: SANTA_JOIN_KB } });
+    }
     return jobs;
   }
   if (ph === "write" && m >= 10 * 60) {
