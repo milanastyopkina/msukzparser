@@ -56,6 +56,7 @@ SPEC_RE = re.compile(r"(?i)(?<!\w)спец\.?\s*группа")
 ZOOM_RE = re.compile(
     r"(?i)zoom(?:-(\d+))?[\s:|,]*(?:идентификатор:?\s*)?(\d[\d ]{7,12}\d)\s*,?\s*код\s*доступа:?\s*(\w+)"
 )
+ZOOM_ID_ONLY_RE = re.compile(r"(?i)идентификатор:?\s*(\d[\d ]{7,12}\d)\s*,?\s*код\s*доступа:?\s*(\w+)")
 DATE_WORDS_RE = re.compile(
     r"(?<![а-яё])со?\s+(\d{1,2})(?:\s+([а-яё]+))?\s+по\s+(\d{1,2})\s+([а-яё]+)\s+(\d{4})", re.I
 )
@@ -118,6 +119,10 @@ def parse_zooms(text: str) -> dict[str, tuple[str, str]]:
     for m in ZOOM_RE.finditer(text):
         key = m.group(1) or ""
         zooms.setdefault(key, (squash(m.group(2)), m.group(3)))
+    if not zooms:   # шапка без слова «ZOOM»: «Идентификатор: 997 8300 3573, код доступа: 6360»
+        m = ZOOM_ID_ONLY_RE.search(text)
+        if m:
+            zooms[""] = (squash(m.group(1)), m.group(2))
     return zooms
 
 
