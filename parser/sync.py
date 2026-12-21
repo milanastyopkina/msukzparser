@@ -26,7 +26,7 @@ COURSE_ID = int(os.getenv("MOODLE_COURSE_ID", "2"))
 MAX_FILE = 30 * 1024 * 1024   # больше 30 МБ — не расписание (защита от «бомб»)
 UA = {"User-Agent": "Mozilla/5.0 (compatible; msu-schedule-bot/1.0)"}
 KEEP_DAYS_JSON = 14     # сколько дней после конца недели держим её в schedule.json
-KEEP_DAYS_SQL = 7       # и в базе бота
+KEEP_DAYS_SQL = 21      # и в базе бота (3 недели: нужны прошлые числитель и знаменатель для «базового» расписания)
 
 
 # --------------------------------------------------------------- Moodle
