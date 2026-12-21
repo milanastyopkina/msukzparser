@@ -187,7 +187,7 @@ async function wrongGroups(env) {
 const wrongText = (code) => `⚠️ <b>${esc(code)}</b>: у вас загружено неверное расписание в Moodle (в файле расписание другой группы). ` +
   `Прошу обратиться с правильным файлом расписания к @aitufmstaff.`;
 
-async function reply(env, chat, text) { return send(env, chat, text + (await freshness(env))); }
+async function reply(env, chat, text, extra = {}) { return send(env, chat, text + (await freshness(env)), extra); }
 
 async function groupKeyboard(env, course) {
   const { results } = await env.DB.prepare("SELECT code, degree, course FROM groups ORDER BY degree DESC, code").all();
@@ -249,7 +249,7 @@ async function notifyKeyboard(env, chat) {
 }
 
 async function userGroup(env, chat) {
-  const u = await env.DB.prepare("SELECT group_code, notify, zoom_old FROM users WHERE chat_id=?1").bind(chat).first();
+  const u = await env.DB.prepare("SELECT group_code, notify, zoom_old, base FROM users WHERE chat_id=?1").bind(chat).first();
   return u;
 }
 
@@ -305,11 +305,13 @@ const INFO_TEXT = `<b>Что умеет Мудлик</b>
 // Разовая рассылка всем пользователям (по одному разу на id). Чтобы разослать новое — задайте
 // const BROADCAST = { id: "upd2", text: `...` }; (новый id), задеплойте, а после рассылки верните null.
 // until (необязательно) — последний день рассылки: после него новые пользователи её уже не получат
-const BROADCAST = { id: "kz_dec16", until: "2026-12-16", text: `🇰🇿 <b>С Днём Независимости Республики Казахстан!</b>
+const BROADCAST = { id: "upd_dec21", until: "2026-12-22", text: `✨ <b>Мини-обновление Мудлика</b>
 
-Желаю процветания, стабильности, новых амбициозных проектов и больших побед нам и нашей стране.
+📋 <b>Базовое расписание.</b> Если в Moodle ещё нет расписания на неделю, бот предложит кнопками показывать прошлый числитель или знаменатель, пока не выложат новое. Откройте /week или /nextweek, кнопки будут там. Когда появится официальное расписание, оно само заменит базовое.
 
-Алға, Қазақстан! 🇰🇿` };
+📝 <b>Зачёты.</b> Для части групп расписание этой недели пришлось загрузить вручную, с фото стенда и присланных файлов. Если у вас не отображались зачёты, загляните в /week ещё раз. Если что-то не совпадает с настоящим расписанием, напишите в /support.
+
+🎅 <b>Тайный Санта.</b> Запись открыта до 22 декабря включительно: нажмите /santa и «Участвую». Ничего покупать не нужно, вы просто напишете тёплое поздравление случайному студенту КФ МГУ и сами получите поздравление 30–31 декабря.` };
 const bcActive = (today) => !!BROADCAST && (!BROADCAST.until || today <= BROADCAST.until);
 
 // ---------------------------------------------------------------- Анекдот дня
@@ -1155,6 +1157,80 @@ async function countUsage(env, chat, cmd) {
   } catch { /* таблицы ещё нет — не мешаем ответу */ }
 }
 
+// ---------------------------------------------------------------- Базовое расписание (числитель / знаменатель)
+// Если расписания на неделю нет, студент может временно смотреть прошлую неделю того же типа (числитель или знаменатель).
+// Выбор хранится в users.base: "2026-12-28:2026-12-14;…" (неделя без расписания : неделя-образец). Как только
+// настоящее расписание появляется, выбор просто перестаёт действовать.
+// Тип недели считаем от опорной недели; в новом семестре, если чередование сбилось, поменяйте опору.
+const PARITY_ANCHOR = { mon: "2026-12-21", p: "ч" };
+const parityOf = (mon) => {
+  const k = Math.round((Date.parse(mon) - Date.parse(PARITY_ANCHOR.mon)) / (7 * 86400e3));
+  return Math.abs(k) % 2 === 0 ? PARITY_ANCHOR.p : (PARITY_ANCHOR.p === "ч" ? "з" : "ч");
+};
+const PNAME = { ч: "числитель", з: "знаменатель" };
+const shiftIso = (d, days) => iso(addDays(new Date(d + "T00:00:00Z"), days));
+const weekSpan = (mon) => `${fmtDate(mon).slice(3, 8)}–${fmtDate(shiftIso(mon, 5)).slice(3, 8)}`;
+const baseMap = (u) => Object.fromEntries((u?.base || "").split(";").filter(Boolean).map((x) => x.split(":")));
+async function weekRowsRaw(env, g, mon) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM cur_lessons WHERE group_code=?1 AND date BETWEEN ?2 AND ?3 ORDER BY date, start_min, sub").bind(g, mon, shiftIso(mon, 5)).all();
+  return results;
+}
+// Строки базовой недели, перенесённые на нужную неделю (или null)
+async function baseRows(env, u, g, mon) {
+  const src = baseMap(u)[mon];
+  if (!src) return null;
+  const rows = await weekRowsRaw(env, g, src);
+  if (!rows.length) return null;
+  const shift = Math.round((Date.parse(mon) - Date.parse(src)) / 86400e3);
+  return { src, rows: rows.map((l) => ({ ...l, date: shiftIso(l.date, shift) })) };
+}
+const baseNote = (src, mon) => `⚠️ <i>Официального расписания на эту неделю нет. Показано базовое: как в неделю ${weekSpan(src)} (${PNAME[parityOf(src)]}). Возможны изменения.</i>`;
+// Кнопки выбора образца: последняя сохранённая неделя каждого типа
+async function baseKb(env, g, mon) {
+  const { results } = await env.DB.prepare(
+    "SELECT DISTINCT date(date, 'weekday 0', '-6 days') w FROM cur_lessons WHERE group_code=?1 AND date < ?2 ORDER BY w DESC LIMIT 8").bind(g, mon).all();
+  const pick = {};
+  for (const r of results) { const p = parityOf(r.w); if (!pick[p]) pick[p] = r.w; }
+  const btn = (p) => pick[p] ? [{ text: `📋 Как ${PNAME[p]} (${weekSpan(pick[p])})${p === parityOf(mon) ? " ✓" : ""}`, callback_data: `bs:${dcode(mon)}:${dcode(pick[p])}` }] : null;
+  const rows = [btn(parityOf(mon)), btn(parityOf(mon) === "ч" ? "з" : "ч")].filter(Boolean);
+  return rows.length ? { inline_keyboard: rows } : null;
+}
+const BASE_ASK = (mon) => `\n\nНа эту неделю по графику <b>${PNAME[parityOf(mon)]}</b>. Пока официального расписания нет, можно смотреть базовое — как в прошлую такую неделю:`;
+// /week, /nextweek и т.п.: настоящее расписание, иначе базовое, иначе предложение выбрать базовое
+async function weekView(env, u, g, mon, title, zold) {
+  const rows = await weekRowsRaw(env, g, mon);
+  if (rows.length) return { text: rangeFromRows(g, rows, title, zold) };
+  const b = await baseRows(env, u, g, mon);
+  if (b) return { text: `${baseNote(b.src, mon)}\n\n` + rangeFromRows(g, b.rows, title, zold),
+    kb: { inline_keyboard: [[{ text: "Не показывать базовое", callback_data: `bs:${dcode(mon)}:0` }]] } };
+  const kb = await baseKb(env, g, mon);
+  return { text: rangeFromRows(g, [], title, zold) + (kb ? BASE_ASK(mon) : ""), kb };
+}
+async function dayView(env, u, g, date, title, zold) {
+  const mon = monOf(date);
+  if (fmtDate(date).startsWith("Вс") || (await weekRowsRaw(env, g, mon)).length) return { text: await dayText(env, g, date, title, zold) };
+  const b = await baseRows(env, u, g, mon);
+  if (b) return { text: `${baseNote(b.src, mon)}\n\n` + dayFromRows(g, date, b.rows.filter((l) => l.date === date), title, zold) };
+  const kb = await baseKb(env, g, mon);
+  return { text: (await dayText(env, g, date, title, zold)) + (kb ? BASE_ASK(mon) : ""), kb };
+}
+async function baseCallback(env, cb, chat) {
+  await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
+  const m = /^bs:(\d{8}):(\d{8}|0)$/.exec(cb.data);
+  if (!m) return;
+  const mon = dfrom(m[1]);
+  const u = await userGroup(env, chat);
+  if (!u?.group_code) return;
+  const map = baseMap(u);
+  for (const k of Object.keys(map)) if (k < iso(addDays(nowLocal(env), -7))) delete map[k];   // прошедшие недели забываем
+  if (m[2] === "0") delete map[mon]; else map[mon] = dfrom(m[2]);
+  u.base = Object.entries(map).map(([a, b]) => `${a}:${b}`).join(";") || null;
+  await env.DB.prepare("UPDATE users SET base=?2 WHERE chat_id=?1").bind(chat, u.base).run();
+  const v = await weekView(env, u, u.group_code, mon, `🗓 Неделя с ${fmtDate(mon).slice(3)}`, u.zoom_old === 1);
+  return send(env, chat, v.text + (await freshness(env)), v.kb ? { reply_markup: v.kb } : {});
+}
+
 async function handleMessage(env, msg) {
   const chat = msg.chat.id;
   const fl = flood(chat);
@@ -1168,7 +1244,7 @@ async function handleMessage(env, msg) {
   const cmd = text.split(/[\s@]/)[0].toLowerCase();
   await countUsage(env, chat, cmd);
   if (cmd === "/info" || cmd === "/help") return send(env, chat, INFO_TEXT, { reply_markup: supportKb });
-  if (cmd === "/stats") return send(env, chat, await statsText(env));
+  if (cmd === "/stats" && (!env.ADMIN_ID || isAdmin(env, chat))) return send(env, chat, await statsText(env));
   if (cmd === "/joke" || cmd === "/anekdot") {
     const j = await env.DB.prepare("SELECT text FROM jokes WHERE day NOT LIKE 'p:%' ORDER BY day DESC LIMIT 1").first();
     return send(env, chat, j ? jokeText(j.text) : "Анекдотов пока нет. Загляните завтра после 9:00.");
@@ -1205,20 +1281,21 @@ async function handleMessage(env, msg) {
     if (!has) return reply(env, chat, `Для группы <b>${esc(g)}</b> расписание пока не опубликовано на Moodle. Как только оно появится, оно будет здесь автоматически.`);
   }
   if (cmd === "/news") return send(env, chat, SUBS_TEXT, { reply_markup: await subsKeyboard(env, chat) });
-  if (cmd === "/today") return reply(env, chat, await dayText(env, g, today, "📅 Сегодня", zold));
-  if (cmd === "/tomorrow") return reply(env, chat, await dayText(env, g, iso(addDays(nowLocal(env), 1)), "📅 Завтра", zold));
+  const out = (v) => reply(env, chat, v.text, v.kb ? { reply_markup: v.kb } : {});
+  if (cmd === "/today") return out(await dayView(env, u, g, today, "📅 Сегодня", zold));
+  if (cmd === "/tomorrow") return out(await dayView(env, u, g, iso(addDays(nowLocal(env), 1)), "📅 Завтра", zold));
   if (cmd === "/week") {
     const d = nowLocal(env);
     if (d.getUTCDay() === 0) {   // в воскресенье «эта неделя» уже прошла — показываем наступающую
       const mon = addDays(d, 1);
-      return reply(env, chat, await rangeText(env, g, iso(mon), 6, `🗓 Неделя с ${fmtDate(iso(mon)).slice(3)}`, zold));
+      return out(await weekView(env, u, g, iso(mon), `🗓 Неделя с ${fmtDate(iso(mon)).slice(3)}`, zold));
     }
     const mon = addDays(d, -((d.getUTCDay() + 6) % 7));
-    return reply(env, chat, await rangeText(env, g, iso(mon), 6, "🗓 Эта неделя", zold));
+    return out(await weekView(env, u, g, iso(mon), "🗓 Эта неделя", zold));
   }
   if (cmd === "/nextweek") {
     const d = nowLocal(env); const mon = addDays(d, 7 - ((d.getUTCDay() + 6) % 7));
-    return reply(env, chat, await rangeText(env, g, iso(mon), 6, "🗓 Следующая неделя", zold));
+    return out(await weekView(env, u, g, iso(mon), "🗓 Следующая неделя", zold));
   }
   if (cmd === "/next") {
     const d = nowLocal(env); const m = d.getUTCHours() * 60 + d.getUTCMinutes();
@@ -1258,6 +1335,7 @@ async function handleCallback(env, cb) {
   if (cb.data.startsWith("cl:")) return calcCallback(env, cb, chat);
   if (cb.data.startsWith("dl:")) return dlCallback(env, cb, chat);
   if (cb.data.startsWith("sn:")) return santaCallback(env, cb, chat);
+  if (cb.data.startsWith("bs:")) return baseCallback(env, cb, chat);
   if (cb.data?.startsWith("s:")) {
     const feed = cb.data.slice(2);
     await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
@@ -1565,6 +1643,10 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     const zm = /^\/z\/(\d{8,12})(?:\/([A-Za-z0-9]{1,16}))?$/.exec(url.pathname);
+    if (zm && req.method === "GET") {
+      const known = await env.DB.prepare("SELECT 1 FROM lessons WHERE REPLACE(zid,' ','')=?1 LIMIT 1").bind(zm[1]).first();
+      if (!known) return new Response("not found", { status: 404 });
+    }
     if (zm && req.method === "GET") return new Response(zoomPage(zm[1], zm[2] || ""), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer" } });
     if (url.pathname === "/setup") {
       if (!safeEq(url.searchParams.get("key") || "", env.SETUP_KEY)) return new Response("not found", { status: 404 });
